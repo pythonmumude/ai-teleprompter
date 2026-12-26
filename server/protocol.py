@@ -22,19 +22,20 @@ UP_SCRIPT = "script"    # {"t":"script","text":"全稿"}
 UP_RESET = "reset"      # {"t":"reset","clause":0}     可选，跳到某句
 UP_END = "end"          # {"t":"end"}                  收工，flush 最后一块
 UP_PING = "ping"        # {"t":"ping","ts":123}
+UP_RESUME = "resume"    # {"t":"resume"} 开始/继续朗读（重新建立云端会话）
 
-UP_KINDS = {UP_HELLO, UP_SCRIPT, UP_RESET, UP_END, UP_PING}
+UP_KINDS = {UP_HELLO, UP_SCRIPT, UP_RESET, UP_END, UP_PING, UP_RESUME}
 
 # ---------------- 下行：Mac → iPhone ----------------
 
 DOWN_READY = "ready"    # {"t":"ready","model","device","chunkMs"}
 DOWN_CURSOR = "cursor"  # 见 Aligner.cursor_json
 DOWN_CHUNK = "chunk"    # {"t":"chunk","asr":"本块识别文本"}   只给调试页
-DOWN_STATE = "state"    # {"t":"state","audio":{...},"asr":{...},"rec":{...}}
-DOWN_REC = "rec"        # {"t":"rec","sid","seq","bytes","parts"}
+DOWN_STATE = "state"    # {"t":"state","audio":{...},"asr":{...},"align":{...}}
 DOWN_SCRIPT = "script"  # {"t":"script","text","chars","clauses"}
 DOWN_ERROR = "error"    # {"t":"error","msg"}
 DOWN_PONG = "pong"      # {"t":"pong","ts"}
+DOWN_PAUSED = "paused"  # 自动暂停（30 秒无声 / 15 分钟上限 / 无音频）
 
 
 def dumps(obj: dict) -> str:
@@ -72,5 +73,9 @@ def error_msg(msg: str) -> dict:
     return {"t": DOWN_ERROR, "msg": msg}
 
 
-def state_msg(*, audio: dict, asr: dict, align: dict, rec: dict) -> dict:
-    return {"t": DOWN_STATE, "audio": audio, "asr": asr, "align": align, "rec": rec}
+def state_msg(*, audio: dict, asr: dict, align: dict) -> dict:
+    return {"t": DOWN_STATE, "audio": audio, "asr": asr, "align": align}
+
+
+def paused_msg(reason: str = "") -> dict:
+    return {"t": DOWN_PAUSED, "reason": reason}

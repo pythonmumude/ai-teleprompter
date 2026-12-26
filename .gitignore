@@ -1,5 +1,8 @@
 # 录制产物：本机素材，体积大（一次录制几百 MB），不入库
 recordings/
+# 部署凭据与自签证书（绝不入库）
+.env
+certs/
 
 # Python
 __pycache__/
@@ -22,3 +25,9 @@ venv/
 # 临时与日志
 *.log
 *.tmp
+
+# 连续跟随的本地改动前备份、模拟麦克风输入、录屏与本地测试截图/交接记录
+/work/
+/renders/
+/tests/shots/
+*交接.md

@@ -9,795 +9,422 @@
 <title>提词器</title>
 <style>
   :root{
-    --sa-top: env(safe-area-inset-top, 44px);
-    --sa-bottom: env(safe-area-inset-bottom, 20px);
-    --fs: 24px;                 /* 字号，可调 */
-    --lh: 1.6;
-    --band-lines: 5;            /* 默认显示几行。给折行留余量：句子长时会占两行，
-                                   按 4 算的话当前句很容易被切掉半个 */
-    --cl-gap: 6px;              /* 句间间距 */
-    /* 默认带高 = 每句实际高度 × 行数。
-       注意每句还带 margin-bottom（--cl-gap），漏了它最后一行会被切掉半个。 */
-    --band-h: calc((var(--fs) * var(--lh) + var(--cl-gap)) * var(--band-lines) + 20px);
-
-    /* 四态配色：已读熄灭 → 正在读的白 → 下一段的黄（眼睛的落点）→ 更远的灰 */
-    --dim: rgba(255,255,255,.40);
-    --done: rgba(255,255,255,.20);
-    --cur: #ffffff;
-    --next: #FFD84D;
-    --read: #FFD84D;   /* 强调黄：手柄激活、进度游标等装饰用 */
-
-    /* 玻璃与描边 */
-    --glass: rgba(16,17,20,.68);
-    --stroke: rgba(255,255,255,.10);
-    --stroke-hi: rgba(255,255,255,.24);
-    --shadow: 0 10px 30px rgba(0,0,0,.45);
-    --r: 18px;
-    --ease: cubic-bezier(.22,.61,.36,1);
+    --sa-top: env(safe-area-inset-top, 0px);
+    --sa-bottom: env(safe-area-inset-bottom, 0px);
+    --fs: 30px;                  /* 字号（滑杆控制） */
+    --gap: 22px;                 /* 行距：字号之外固定多少 px 空白，与字号无关（滑杆控制） */
+    --dim: rgba(255,255,255,.42);    /* 未读：灰白 */
+    --done: rgba(255,255,255,.18);   /* 已读：变暗 */
+    --next: #FFD84D;                 /* 当前读到的整句：黄色 */
   }
   *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
   html,body{margin:0;height:100%;background:#000;overflow:hidden;
     overscroll-behavior:none;touch-action:none;
     font-family:-apple-system,"PingFang SC","Noto Sans SC",sans-serif;
     -webkit-user-select:none;user-select:none}
+  body{display:flex;flex-direction:column}
 
-  /* 底层：全屏前置摄像头预览 */
-  #cam{position:fixed;inset:0;width:100%;height:100%;object-fit:cover;
-       background:#000;z-index:0}
-
-  /* 提词带：位置和尺寸都由 CSS 变量控制，四角可拖拽
-     （--bx/--by/--bw/--bh 由 JS 在拖拽后写入；不写就走默认值） */
-  #band{position:fixed;z-index:10;
-    left:var(--bx,12px);
-    top:var(--by,calc(var(--sa-top) + 8px));
-    width:var(--bw,calc(100% - 24px));
-    height:var(--bh,var(--band-h));
-    background:var(--glass);
-    -webkit-backdrop-filter:blur(18px) saturate(140%);
-    backdrop-filter:blur(18px) saturate(140%);
-    border:1px solid var(--stroke);
-    border-radius:var(--r);
-    box-shadow:var(--shadow);
-    touch-action:none;
-    transition:box-shadow .25s var(--ease),border-color .25s var(--ease)}
-  #band.dragging{border-color:var(--stroke-hi);box-shadow:0 14px 42px rgba(0,0,0,.6)}
-  /* 歌词裁剪单独一层：带子自身要 overflow:visible，否则四角手柄会被切掉 */
-  #clip{position:absolute;inset:0;overflow:hidden;border-radius:inherit}
-  #lines{position:absolute;left:0;right:0;top:0;
-    padding:10px 20px;will-change:transform}
-
-  .cl{font-size:var(--fs);line-height:var(--lh);color:var(--dim);
-      margin:0 0 var(--cl-gap);font-weight:500;
-      transition:color .22s var(--ease)}
-  .cl.done{color:var(--done)}                  /* 已读过的：熄灭，不用再看 */
-  .cl.next{color:var(--next);font-weight:600}  /* 下一段：黄色，眼睛的落点 */
-  .cl.cur{color:var(--cur);font-weight:700}    /* 正在读的：白 + 加粗 */
-  .wipe{display:inline}
-  /* 句内扫光：读过的字熄灭（变暗），还没读的保持亮白 ——
-     亮到哪里就是读到哪；黄色永远在下一段等着，视线不用回头找。 */
-  .cl.cur .wipe{
-    background-image:linear-gradient(90deg,
-      var(--done) 0 var(--wipe,0%), var(--cur) var(--wipe,0%) 100%);
-    -webkit-background-clip:text;background-clip:text;
-    -webkit-text-fill-color:transparent;color:transparent}
-  /* 不支持 background-clip 的浏览器：当前句整句白，已读句整句熄灭 */
-  .no-wipe .cl.cur{color:var(--cur)}
-  .no-wipe .cl.done{color:var(--done)}
-
-  /* 四角手柄：常驻低对比，拖动时变黄放大 */
-  .h{position:absolute;width:42px;height:42px;z-index:3;touch-action:none;
-     display:flex;align-items:center;justify-content:center}
-  .h::after{content:"";width:11px;height:11px;border-radius:50%;
-    background:rgba(255,255,255,.40);
-    box-shadow:0 0 0 1.5px rgba(0,0,0,.32);
-    transition:background .18s var(--ease),transform .18s var(--ease)}
-  .h.active::after{background:var(--read);transform:scale(1.3)}
-  .h.nw{left:-9px;top:-9px}
-  .h.ne{right:-9px;top:-9px}
-  .h.sw{left:-9px;bottom:-9px}
-  .h.se{right:-9px;bottom:-9px}
-
-  /* HUD 状态条：紧贴提词带下沿 */
-  #hud{position:fixed;z-index:30;left:12px;right:12px;
-    top:calc(var(--by, calc(var(--sa-top) + 8px)) + var(--bh, var(--band-h)) + 10px);
-    display:flex;gap:6px;flex-wrap:wrap;justify-content:center;pointer-events:none}
-  .chip{font-size:11px;padding:4px 9px;border-radius:999px;
-    background:rgba(0,0,0,.5);color:rgba(255,255,255,.72);
-    border:1px solid transparent;
-    -webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px)}
-  .chip.bad{color:#F7C1C1;border-color:rgba(226,75,74,.55)}
-  .chip.good{color:#9FE1CB;border-color:rgba(93,202,165,.35)}
-
-  /* 跑道条 */
-  #meter{position:fixed;left:16px;right:16px;bottom:calc(var(--sa-bottom) + 56px);
-    z-index:20;height:3px;border-radius:2px;background:rgba(255,255,255,.14)}
-  #meterP{position:absolute;left:0;top:0;bottom:0;background:rgba(255,255,255,.55);
-    border-radius:2px;width:0;transition:width .3s linear}
-  #meterD{position:absolute;top:-3px;width:2px;height:9px;background:var(--read);
-    border-radius:1px;left:0}
-
-  /* 底部控制 */
-  #ctrl{position:fixed;left:0;right:0;bottom:calc(var(--sa-bottom) + 8px);
-    z-index:20;display:flex;gap:7px;justify-content:center;flex-wrap:wrap;
-    padding:0 12px}
-  .pill{appearance:none;border:1px solid rgba(255,255,255,.20);
-    background:rgba(0,0,0,.55);color:rgba(255,255,255,.86);
-    font-size:13px;padding:8px 14px;border-radius:999px;
+  /* 顶部极简控制条 */
+  #bar{flex:none;display:flex;align-items:center;gap:6px 10px;flex-wrap:wrap;
+    padding:calc(var(--sa-top) + 6px) 12px 6px;
+    background:rgba(14,15,18,.86);
     -webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);
-    transition:background .18s var(--ease),color .18s var(--ease),
-               border-color .18s var(--ease),transform .12s var(--ease)}
-  .pill:active{transform:scale(.95)}
-  .pill.warn{border-color:rgba(226,75,74,.6);color:#F7C1C1}
-  .pill.on{background:rgba(255,255,255,.92);color:#111;border-color:#fff}
-  .pill.icon{font-size:14px;font-weight:600;padding:8px 12px;min-width:44px}
-  .fsval{font-size:12px;color:rgba(255,255,255,.55);min-width:22px;
-    text-align:center;align-self:center;
-    font-variant-numeric:tabular-nums}
-
-  /* 设置面板 */
-  #setup{position:fixed;inset:0;z-index:40;display:none;
-    background:#101114;color:#eee;overflow:auto;-webkit-overflow-scrolling:touch;
-    padding:calc(var(--sa-top) + 18px) 18px calc(var(--sa-bottom) + 18px)}
-  #setup.show{display:block}
-  #setup h1{font-size:18px;font-weight:600;margin:0 0 6px}
-  #setup h1 span{color:var(--read)}
-  #setup p{font-size:12.5px;line-height:1.75;color:#8d8d92;margin:6px 0 14px}
-  textarea{width:100%;height:32vh;background:#1a1b1f;color:#eee;
-    border:1px solid #2c2d33;border-radius:14px;padding:13px;font-size:15px;
-    line-height:1.7;resize:none;font-family:inherit;outline:none;
-    transition:border-color .2s var(--ease)}
-  textarea:focus{border-color:#3d3e46}
-  .card{background:#16171b;border:1px solid #24252b;border-radius:16px;
-    padding:14px;margin:12px 0}
-  .btn{appearance:none;border:0;border-radius:14px;padding:15px;
-    font-size:16px;font-weight:600;width:100%;background:#fff;color:#111;
-    transition:transform .12s var(--ease),opacity .18s var(--ease)}
-  .btn:active{transform:scale(.98)}
-  .btn.ghost{background:#232429;color:#ddd}
-  .btn.danger{background:#2a1717;color:#F7C1C1;border:1px solid rgba(226,75,74,.4)}
-  .row{display:flex;align-items:center;gap:10px;margin:12px 0;font-size:13px;color:#b6b6bb}
-  .row>span:first-child{width:64px;flex:none}
-  .row select{appearance:none;flex:1;background:#1e1f24;color:#eee;
-    border:1px solid #2c2d33;border-radius:10px;padding:9px 12px;
-    font-size:13.5px;font-family:inherit;outline:none;min-width:0}
-  .row select:focus{border-color:#3d3e46}
-  .row input[type=range]{flex:1;-webkit-appearance:none;height:4px;border-radius:2px;
-    background:#33343a;outline:none}
-  .row input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;
-    width:20px;height:20px;border-radius:50%;background:#fff;
+    position:relative;z-index:10;font-size:12px;color:#b6b6bb}
+  body.bar-hidden #bar{display:none}
+  .ctl{display:flex;align-items:center;gap:6px;white-space:nowrap}
+  .ctl label{color:#92929a}
+  input[type=range]{width:86px;-webkit-appearance:none;height:4px;border-radius:2px;
+    background:#3a3b42;outline:none}
+  input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;
+    width:18px;height:18px;border-radius:50%;background:#fff;
     box-shadow:0 1px 4px rgba(0,0,0,.5)}
-  .kv{font-size:11.5px;color:#71717a;line-height:1.8;
-    background:#16171b;border-radius:10px;padding:10px;margin-top:10px;
-    white-space:pre-wrap;word-break:break-all}
-  #log{font-size:11px;color:#5f6067;margin-top:10px;line-height:1.75;
-    max-height:15vh;overflow:auto}
-  a{color:#85B7EB}
+  .val{min-width:24px;text-align:right;color:#8a8a92;font-variant-numeric:tabular-nums}
+  .tog{appearance:none;border:1px solid rgba(255,255,255,.22);
+    background:rgba(255,255,255,.06);color:#ddd;font-size:12px;
+    padding:4px 10px;border-radius:999px;font-family:inherit}
+  .tog:active{transform:scale(.96)}
+  .tog.on{background:#fff;color:#111;border-color:#fff}
 
-  /* 录制审阅 */
-  #review{position:fixed;inset:0;z-index:60;display:none;
-    background:rgba(0,0,0,.74);
-    -webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);
-    padding:calc(var(--sa-top) + 16px) 16px calc(var(--sa-bottom) + 16px);
-    flex-direction:column;justify-content:center}
-  #review.show{display:flex}
-  .sheet{background:#141518;border:1px solid var(--stroke);border-radius:22px;
-    padding:18px;width:100%;max-width:520px;margin:0 auto;
-    box-shadow:0 20px 50px rgba(0,0,0,.6)}
-  .sheet h2{font-size:16px;font-weight:600;margin:0 0 4px;
-    display:flex;align-items:center;gap:8px}
-  .sheet h2 i{width:8px;height:8px;border-radius:50%;background:var(--read);
-    font-style:normal;flex:none}
-  .sheet .m{font-size:12px;color:#82828a;margin-bottom:12px;
-    font-variant-numeric:tabular-nums}
-  #rvVid{width:100%;max-height:40vh;border-radius:14px;background:#000;
-    display:block;outline:none}
-  .sheet-ft{display:flex;gap:10px;margin-top:14px}
-  .sheet-ft .btn{margin-top:0;font-size:15px;padding:14px}
-  .rv-err{font-size:12.5px;color:#F7C1C1;background:#241618;
-    border:1px solid rgba(226,75,74,.3);border-radius:12px;
-    padding:10px;margin-bottom:12px;line-height:1.6}
+  /* 文字舞台：整屏都是文字区，不用拖动/缩放 */
+  #stage{position:relative;flex:1;min-height:0;overflow:hidden}
+  #clip{position:absolute;inset:0;overflow:hidden;transform-origin:center center}
+  body.hmirror #clip{transform:scaleX(-1)}          /* 左右镜像 */
+  body.vmirror #clip{transform:scaleY(-1)}          /* 上下镜像 */
+  body.hmirror.vmirror #clip{transform:scaleX(-1) scaleY(-1)}
+  #lines{position:absolute;left:0;right:0;top:0;
+    padding:14px 22px 60vh;will-change:transform;text-align:left}
+  #lines.center{text-align:center}
+  .cl{font-size:var(--fs);line-height:calc(1em + var(--gap));color:var(--dim);
+    margin:0;font-weight:500;transition:color .2s}
+  .cl.done{color:var(--done)}
+  .cl.cur{color:var(--next);font-weight:700}
+  .wipe{display:inline}
 
-  /* ---------- 横屏布局 ----------
-     横屏屏幕矮而宽：提词带少显示两行、宽度铺满，字号默认给更大（见 JS 里的默认值）。
-     横屏时安全区落在左右两侧，env(safe-area-inset-top) 会自动变小，不必特殊处理。 */
-  @media (orientation: landscape) {
-    :root { --band-lines: 3; }
-    #band { left: var(--bx, 8px); width: var(--bw, calc(100% - 16px)); }
-    #lines { padding: 8px 18px; }
-    .h { width: 46px; height: 46px; }
-    .pill { padding: 7px 12px; font-size: 12.5px; }
-    #ctrl { gap: 6px; }
-  }
+  /* 编辑层：没开始时，这一页就是大输入框 */
+  #edit{position:absolute;inset:0;display:none;flex-direction:column;
+    padding:14px 16px calc(var(--sa-bottom) + 14px);background:#000;z-index:5}
+  #edit.show{display:flex}
+  #script{flex:1;width:100%;background:#0e0f12;color:#e8e8ea;
+    border:1px solid #26272d;border-radius:14px;padding:14px;
+    font-size:16px;line-height:1.7;resize:none;font-family:inherit;outline:none;
+    -webkit-user-select:text;user-select:text}
+  #script:focus{border-color:#3d3e46}
+  #hint{flex:none;font-size:12px;color:#7c7c84;margin-top:8px;line-height:1.6}
+  #startBtn{flex:none;margin-top:8px;align-self:flex-end;appearance:none;
+    border:0;border-radius:999px;padding:10px 22px;background:#fff;color:#111;
+    font-size:14px;font-weight:600;font-family:inherit;display:none}
+  #startBtn.show{display:inline-block}
+
+  /* 自动暂停后的「继续」卡片：30 秒无声 / 单次 15 分钟 / 切后台 */
+  #resume{position:fixed;inset:0;z-index:60;display:none;align-items:center;
+    justify-content:center;background:rgba(0,0,0,.62);padding:20px}
+  #resume.show{display:flex}
+  .rcard{background:#15161a;border:1px solid rgba(255,255,255,.14);
+    border-radius:18px;padding:20px 26px;text-align:center;max-width:86vw;
+    box-shadow:0 20px 50px rgba(0,0,0,.55)}
+  #resumeMsg{font-size:14px;color:#ddd;line-height:1.6;margin-bottom:14px}
+  #btnContinue{appearance:none;border:0;border-radius:999px;padding:12px 36px;
+    background:#fff;color:#111;font-size:16px;font-weight:700;font-family:inherit}
+
+  #toast{position:fixed;left:50%;bottom:calc(var(--sa-bottom) + 16px);
+    transform:translateX(-50%);background:rgba(30,31,36,.95);color:#eee;
+    border:1px solid rgba(255,255,255,.16);padding:8px 14px;border-radius:10px;
+    font-size:13px;max-width:86vw;display:none;z-index:50;text-align:center}
+  #toast.show{display:block}
 </style>
 </head>
 <body>
-<video id="cam" autoplay muted playsinline webkit-playsinline></video>
+<header id="bar">
+  <div class="ctl"><label for="fs">字号</label>
+    <input type="range" id="fs" min="14" max="72" step="1" value="30">
+    <span class="val" id="fsv">30</span></div>
+  <div class="ctl"><label for="gap">行距</label>
+    <input type="range" id="gap" min="0" max="60" step="1" value="6">
+    <span class="val" id="gapv">6</span></div>
+  <button class="tog" id="btnMirV">上下镜像</button>
+  <button class="tog" id="btnMirH">左右镜像</button>
+  <button class="tog" id="btnAlign">左对齐</button>
+  <button class="tog" id="btnRestart">重来</button>
+</header>
 
-<div id="band">
+<main id="stage">
   <div id="clip"><div id="lines"></div></div>
-  <div class="h nw" data-h="nw"></div>
-  <div class="h ne" data-h="ne"></div>
-  <div class="h sw" data-h="sw"></div>
-  <div class="h se" data-h="se"></div>
-</div>
+  <div id="edit" class="show">
+    <textarea id="script" placeholder="把口播稿粘贴到这里，自动开始提词……"
+      autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+    <div id="hint">手机横屏使用效果更好。只申请麦克风权限；粘贴后自动开始，改稿可刷新页面。</div>
+    <button id="startBtn">开始提词</button>
+  </div>
+</main>
 
-<div id="hud">
-  <span class="chip" id="chipWs">未连接</span>
-  <span class="chip" id="chipAsr">识别待命</span>
-  <span class="chip" id="chipLvl">电平 --</span>
-  <span class="chip" id="chipRec">未录像</span>
-</div>
-
-<div id="meter"><div id="meterP"></div><div id="meterD"></div></div>
-
-<div id="ctrl">
-  <button class="pill icon" id="btnFsDown">A−</button>
-  <span class="fsval" id="fsNow">24</span>
-  <button class="pill icon" id="btnFsUp">A＋</button>
-  <button class="pill" id="btnPause">暂停</button>
-  <button class="pill" id="btnReset">重置</button>
-  <button class="pill" id="btnSetup">设置</button>
-  <button class="pill warn" id="btnStop">停止</button>
-</div>
-
-<!-- 录制完成后的审阅：先看一眼，再决定留还是丢 -->
-<div id="review">
-  <div class="sheet">
-    <h2><i></i>录制完成</h2>
-    <div class="m" id="rvMeta">—</div>
-    <div class="rv-err" id="rvErr" style="display:none"></div>
-    <video id="rvVid" controls playsinline preload="metadata"></video>
-    <div class="sheet-ft">
-      <button class="btn danger" id="btnDrop">丢弃</button>
-      <button class="btn" id="btnKeep">保存</button>
-    </div>
+<div id="resume">
+  <div class="rcard">
+    <div id="resumeMsg">已自动暂停</div>
+    <button id="btnContinue">继续</button>
   </div>
 </div>
 
-<div id="setup" class="show">
-  <h1>AI 实时跟读<span>提词器</span></h1>
-  <p>粘贴口播稿 → 点「开始提词」。摄像头和麦克风必须在这一次授权里一起给，
-     所以只弹一次权限框。<br>
-     需要 HTTPS（Tailscale 域名）才能拿到摄像头，局域网 http 地址在 iPhone 上会被拒。</p>
-  <textarea id="script" placeholder="把口播稿粘到这里……" autocomplete="off"
-    autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
-
-  <div class="card">
-    <div class="row"><span>音源</span>
-      <select id="srcSel">
-        <option value="phone">手机麦克风</option>
-        <option value="mac">电脑麦克风</option>
-      </select></div>
-    <div class="row" id="macDevRow" style="display:none"><span>设备</span>
-      <select id="macDevSel"><option value="">（读取中…）</option></select></div>
-    <p id="macHint" style="margin:2px 0 10px;display:none"></p>
-    <div class="row"><span>字号</span>
-      <input type="range" id="fs" min="14" max="72" step="1" value="24">
-      <span id="fsv" style="width:44px;text-align:right">24</span></div>
-    <div class="row"><span>预读量</span>
-      <input type="range" id="lead" min="-4" max="10" step="1" value="3">
-      <span id="leadv" style="width:44px;text-align:right">+3 字</span></div>
-    <p style="margin:2px 0 10px">预读量是「高亮跑在声音前面几个字」。
-       实测光标中位落后说话人 2.5 字，设 +3 基本抵消，眼睛更舒服。</p>
-    <div class="row"><span>提词带</span>
-      <button class="pill" id="btnBandReset" style="flex:1">恢复默认位置和大小</button></div>
-    <p style="margin:2px 0 0">提词带可以用四角的小圆点拖拽缩放，直接拖带子本体可以移动。</p>
-  </div>
-
-  <button class="btn" id="btnStart">开始提词</button>
-  <button class="btn ghost" id="btnResume">继续（已有会话）</button>
-  <p style="margin-top:14px">先跑一遍 <a href="probe.html">能力探针</a>，
-     可以量出这台 iPhone 的真实分辨率/码率，不用猜。</p>
-  <div class="kv" id="kv">尚未开始</div>
-  <div id="log"></div>
-</div>
-
+<div id="toast"></div>
 <script src="prompt.js"></script>
 <script src="capture.js"></script>
 <script>
 (function () {
   const $ = (id) => document.getElementById(id);
-  const els = { band: $("band"), lines: $("lines") };
+  const els = { lines: $("lines") };
   const scriptEl = $("script");
-  const kv = $("kv"), logEl = $("log");
+  let cfg = { prompt: {}, audio: {}, wsPort: 8900 };
+  let prompter = null, capture = null;
+  let running = false;
+  let scriptText = "";
+  let toastTimer = 0;
 
-  let cfg = { prompt: {}, record: {}, audio: {}, wsPort: 8788, wsPortPublic: 8444 };
-  let prompter = null, capture = null, scriptText = "";
-  let paused = false;              // 暂停跟随（人想停下来看一眼稿子）
-  let lastState = null;
-
-  // ---- 本地持久化：稿件和偏好，刷新不丢 ----
   const LS = {
     get(k, d) { try { const v = localStorage.getItem("tp." + k); return v === null ? d : v; } catch (_) { return d; } },
     set(k, v) { try { localStorage.setItem("tp." + k, v); } catch (_) {} },
   };
-  scriptEl.value = LS.get("script", "");
-  // 横屏屏幕矮而宽，默认字号给大一点更清楚（用户自己调过就用他的）
-  $("fs").value = LS.get("fs",
-    window.matchMedia("(orientation: landscape)").matches ? "30" : "24");
-  $("lead").value = LS.get("lead", "3");
 
-  function log(s) {
-    const t = new Date().toTimeString().slice(0, 8);
-    logEl.textContent = "[" + t + "] " + s + "\n" + logEl.textContent;
-    if (logEl.textContent.length > 4000) logEl.textContent = logEl.textContent.slice(0, 4000);
+  function toast(text) {
+    const t = $("toast");
+    t.textContent = text;
+    t.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.classList.remove("show"), 4000);
+  }
+
+  // ---------------- 偏好：字号 / 行距 / 上下镜像 / 左右镜像 / 对齐 ----------------
+  const fs0 = parseInt(LS.get("fs",
+    window.matchMedia("(orientation: landscape)").matches ? "30" : "24"), 10);
+  // 行距单位从旧版的「1.55em 之外再加 margin」改成「字号之外固定 px 的空白」。
+  // 第一次加载新版时按当前字号把旧值换算成新值，保持原来的视觉行距。
+  let gap0 = parseInt(LS.get("gap", "22"), 10);
+  if (!Number.isFinite(gap0)) gap0 = 22;
+  const hadOldGap = LS.get("gap", null) !== null;
+  if (LS.get("gapVer", "0") !== "2") {
+    if (hadOldGap) gap0 = Math.round(gap0 + 0.55 * fs0);
+    LS.set("gapVer", "2");
+  }
+  gap0 = Math.max(0, Math.min(60, gap0));
+  const prefs = {
+    fs: fs0,
+    gap: gap0,
+    mirV: LS.get("mirV", "0") === "1",
+    mirH: LS.get("mirH", "0") === "1",
+    center: LS.get("center", "0") === "1",
+  };
+
+  // ---------------- 顶栏：朗读时自动隐藏，点屏幕再出现 ----------------
+  let barTimer = 0;
+  function recenter() {
+    if (!prompter) return;
+    prompter.measure();
+    if (prompter.curIdx >= 0) prompter.scrollTo(prompter.curIdx, false);
+  }
+  function scheduleHideBar() {
+    clearTimeout(barTimer);
+    if (!running) return;
+    barTimer = setTimeout(hideBar, 5000);
+  }
+  function hideBar() {
+    clearTimeout(barTimer);
+    barTimer = 0;
+    document.body.classList.add("bar-hidden");
+    // 顶栏隐藏后舞台变高，当前句要重新居中
+    requestAnimationFrame(recenter);
+  }
+  function showBar(autoHide) {
+    clearTimeout(barTimer);
+    barTimer = 0;
+    document.body.classList.remove("bar-hidden");
+    requestAnimationFrame(recenter);
+    if (autoHide) scheduleHideBar();
   }
 
   function applyPrefs() {
-    const fs = parseInt($("fs").value, 10);
-    document.documentElement.style.setProperty("--fs", fs + "px");
-    $("fsv").textContent = fs;
-    $("fsNow").textContent = fs;
-    const lead = parseInt($("lead").value, 10);
-    $("leadv").textContent = (lead >= 0 ? "+" : "") + lead + " 字";
+    const root = document.documentElement.style;
+    root.setProperty("--fs", prefs.fs + "px");
+    root.setProperty("--gap", prefs.gap + "px");
+    $("fs").value = prefs.fs; $("fsv").textContent = prefs.fs;
+    $("gap").value = prefs.gap; $("gapv").textContent = prefs.gap;
+    document.body.classList.toggle("vmirror", prefs.mirV);
+    document.body.classList.toggle("hmirror", prefs.mirH);
+    els.lines.classList.toggle("center", prefs.center);
+    $("btnMirV").classList.toggle("on", prefs.mirV);
+    $("btnMirH").classList.toggle("on", prefs.mirH);
+    $("btnAlign").textContent = prefs.center ? "居中" : "左对齐";
+    $("btnAlign").classList.toggle("on", prefs.center);
+    $("btnRestart").classList.toggle("on", running);
+    LS.set("fs", String(prefs.fs));
+    LS.set("gap", String(prefs.gap));
+    LS.set("mirV", prefs.mirV ? "1" : "0");
+    LS.set("mirH", prefs.mirH ? "1" : "0");
+    LS.set("center", prefs.center ? "1" : "0");
     if (prompter) {
-      prompter.setLead(lead);
-      // 字号变了行高跟着变，必须重新量一次，否则滚动定位会偏
       prompter.measure();
       if (prompter.curIdx >= 0) prompter.scrollTo(prompter.curIdx, false);
     }
-    LS.set("fs", fs);
-    LS.set("lead", lead);
   }
-  $("fs").oninput = applyPrefs;
-  $("lead").oninput = applyPrefs;
+  $("fs").oninput = () => { prefs.fs = parseInt($("fs").value, 10); applyPrefs(); };
+  $("gap").oninput = () => { prefs.gap = parseInt($("gap").value, 10); applyPrefs(); };
+  $("btnMirV").onclick = () => { prefs.mirV = !prefs.mirV; applyPrefs(); };
+  $("btnMirH").onclick = () => { prefs.mirH = !prefs.mirH; applyPrefs(); };
+  $("btnAlign").onclick = () => { prefs.center = !prefs.center; applyPrefs(); };
 
-  // 运行中也能调字号：底部常驻的 A− / A＋
-  function bumpFont(delta) {
-    const cur = parseInt($("fs").value, 10) || 24;
-    const next = Math.max(14, Math.min(72, cur + delta));
-    if (next === cur) return;
-    $("fs").value = next;
-    applyPrefs();
+  // ---------------- 编辑区 ----------------
+  function showEdit(show) {
+    $("edit").classList.toggle("show", show);
+    $("startBtn").classList.toggle("show", show && !!scriptEl.value.trim());
+    if (show) { try { scriptEl.focus({ preventScroll: true }); } catch (_) {} }
   }
-  $("btnFsDown").onclick = () => bumpFont(-2);
-  $("btnFsUp").onclick = () => bumpFont(2);
-
-  // ---- 音源：手机麦 / 电脑麦 ----
-  //
-  // 页面只负责把选择告诉服务端（服务端单例，谁改都算数），
-  // 真正的采集在 server/macmic.py 里用 ffmpeg avfoundation 做。
-  const srcSel = $("srcSel"), macDevRow = $("macDevRow"), macDevSel = $("macDevSel");
-  srcSel.value = LS.get("src", "phone");
-
-  function syncSrcUi() {
-    const isMac = srcSel.value === "mac";
-    macDevRow.style.display = isMac ? "flex" : "none";
-    $("macHint").style.display = isMac ? "block" : "none";
-  }
-
-  const deviceValue = () => (macDevSel.value === "" ? "" : ":" + macDevSel.value);
-
-  async function loadMacDevices() {
-    try {
-      const j = await (await fetch("/api/audio/devices", { cache: "no-store" })).json();
-      const list = j.devices || [];
-      const saved = LS.get("macdev", "");
-      macDevSel.innerHTML = list.length
-        ? list.map((d) => '<option value="' + d.index + '">' + d.name +
-            (d.virtual ? "（虚拟设备）" : "") + "</option>").join("")
-        : '<option value="">（没找到输入设备）</option>';
-      if (saved && list.some((d) => d.index === saved)) macDevSel.value = saved;
-      const cur = list.find((d) => d.index === macDevSel.value);
-      $("macHint").textContent = (cur && cur.virtual)
-        ? "⚠️ 选中的是虚拟声卡（BlackHole 这类），它本身采不到真实声音 —— 请换成物理麦克风（USB 麦 / 耳麦），或在「系统设置 → 声音 → 输入」里把默认输入切过去。"
-        : "电脑麦克风由 Mac 本机采集，提词跟随和成品音轨都用它；手机只负责画面。";
-    } catch (_) {
-      macDevSel.innerHTML = '<option value="">（设备列表读取失败）</option>';
-    }
-  }
-
-  async function applyAudioSource() {
-    const src = srcSel.value;
-    try {
-      const url = "/api/audio/source?src=" + src + "&device=" +
-        encodeURIComponent(src === "mac" ? deviceValue() : "");
-      const j = await (await fetch(url, { method: "POST" })).json();
-      log(j.ok
-        ? ("音源：" + (src === "mac" ? "电脑麦克风" : "手机麦克风"))
-        : ("切音源失败：" + (j.error || "未知")));
-    } catch (exc) {
-      log("切音源请求失败：" + exc.message);
-    }
-  }
-
-  srcSel.onchange = () => {
-    LS.set("src", srcSel.value);
-    syncSrcUi();
-    if (srcSel.value === "mac") loadMacDevices();
-    applyAudioSource();
-  };
-  macDevSel.onchange = () => {
-    LS.set("macdev", macDevSel.value);
-    loadMacDevices();
-    applyAudioSource();
-  };
-  syncSrcUi();
-  if (srcSel.value === "mac") loadMacDevices();
-
-  function chip(id, text, cls) {
-    const el = $(id);
-    el.textContent = text;
-    el.className = "chip" + (cls ? " " + cls : "");
-  }
-
-  // ================= 提词带：拖动 + 四角缩放 =================
-  //
-  // 位置尺寸写进 CSS 变量并持久化。不写变量时走 CSS 默认值（自适应全宽），
-  // 这样「用户没动过」和「用户调过」是两种状态，恢复默认只需清掉变量。
-  const BAND_MIN_W = 200, BAND_MIN_H = 84;
-  const band = els.band;
-
-  // 横屏 / 竖屏各自记一套位置尺寸：手机转过来后布局完全不同，
-  // 共用一套会互相破坏（竖屏调好的窄带搬到横屏就不合适了）。
-  const isLandscape = () =>
-    window.matchMedia("(orientation: landscape)").matches;
-  const bandKey = () => (isLandscape() ? "band-l" : "band-p");
-
-  function bandBox() {
-    const r = band.getBoundingClientRect();
-    return { x: r.left, y: r.top, w: r.width, h: r.height };
-  }
-
-  function setBand(box) {
-    const root = document.documentElement.style;
-    root.setProperty("--bx", Math.round(box.x) + "px");
-    root.setProperty("--by", Math.round(box.y) + "px");
-    root.setProperty("--bw", Math.round(box.w) + "px");
-    root.setProperty("--bh", Math.round(box.h) + "px");
-  }
-
-  function clearBandVars() {
-    const root = document.documentElement.style;
-    ["--bx", "--by", "--bw", "--bh"].forEach((v) => root.removeProperty(v));
-  }
-
-  function saveBand() {
-    const b = bandBox();
-    LS.set(bandKey(), JSON.stringify({ x: b.x, y: b.y, w: b.w, h: b.h }));
-  }
-
-  function clearBand() {
-    clearBandVars();
-    LS.set(bandKey(), "");
-    if (prompter) prompter.measure();
-  }
-
-  /** 载入当前方向的尺寸并夹回视口（转屏后必须重做，否则会有一半跑到屏幕外）。 */
-  function restoreBand() {
-    clearBandVars();                      // 先清掉上一个方向的 inline 值
-    const raw = LS.get(bandKey(), "");
-    if (raw) {
-      try {
-        const b = JSON.parse(raw);
-        const vw = innerWidth, vh = innerHeight;
-        setBand({
-          x: Math.max(0, Math.min(b.x, vw - BAND_MIN_W)),
-          y: Math.max(0, Math.min(b.y, vh - BAND_MIN_H)),
-          w: Math.max(BAND_MIN_W, Math.min(b.w, vw)),
-          h: Math.max(BAND_MIN_H, Math.min(b.h, vh)),
-        });
-      } catch (_) {}
-    }
-    if (prompter) prompter.measure();
-  }
-  restoreBand();
-
-  function dragStart(e, mode, corner) {
-    e.preventDefault();
-    e.stopPropagation();
-    const start = bandBox();
-    const sx = e.clientX, sy = e.clientY;
-    const vw = innerWidth, vh = innerHeight;
-    let moved = false;
-
-    band.classList.add("dragging");
-    const handle = mode === "resize"
-      ? band.querySelector('.h[data-h="' + corner + '"]') : null;
-    if (handle) handle.classList.add("active");
-
-    const target = e.currentTarget;
-    if (target.setPointerCapture) {
-      try { target.setPointerCapture(e.pointerId); } catch (_) {}
-    }
-
-    function onMove(ev) {
-      const dx = ev.clientX - sx, dy = ev.clientY - sy;
-      if (!moved && Math.abs(dx) + Math.abs(dy) > 4) moved = true;
-      if (!moved) return;
-
-      let { x, y, w, h } = start;
-      if (mode === "move") {
-        x = Math.max(0, Math.min(start.x + dx, vw - start.w));
-        y = Math.max(0, Math.min(start.y + dy, vh - start.h));
-      } else {
-        // 四个角分别决定哪条边跟着动，对边固定
-        if (corner === "nw" || corner === "sw") {
-          const nx = Math.max(0, Math.min(start.x + dx, start.x + start.w - BAND_MIN_W));
-          w = start.x + start.w - nx; x = nx;
-        } else {
-          const nw = Math.max(BAND_MIN_W, Math.min(start.w + dx, vw - start.x));
-          w = nw;
-        }
-        if (corner === "nw" || corner === "ne") {
-          const ny = Math.max(0, Math.min(start.y + dy, start.y + start.h - BAND_MIN_H));
-          h = start.y + start.h - ny; y = ny;
-        } else {
-          h = Math.max(BAND_MIN_H, Math.min(start.h + dy, vh - start.y));
-        }
-      }
-      setBand({ x, y, w, h });
-      // 边拖边重排：字号没变但可用宽度变了，重新量一次更稳
-      if (prompter) prompter.measure();
-    }
-
-    function onUp() {
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-      window.removeEventListener("pointercancel", onUp);
-      band.classList.remove("dragging");
-      if (handle) handle.classList.remove("active");
-      if (moved) {
-        saveBand();
-        if (prompter && prompter.curIdx >= 0) prompter.scrollTo(prompter.curIdx, false);
-      }
-    }
-
-    window.addEventListener("pointermove", onMove, { passive: false });
-    window.addEventListener("pointerup", onUp);
-    window.addEventListener("pointercancel", onUp);
-  }
-
-  // 拖带子本体 = 移动
-  band.addEventListener("pointerdown", (e) => {
-    if (e.target.classList && e.target.classList.contains("h")) return;
-    dragStart(e, "move");
+  scriptEl.addEventListener("input", () => {
+    LS.set("script", scriptEl.value);
+    if (!running) $("startBtn").classList.toggle("show", !!scriptEl.value.trim());
   });
-  // 四角 = 缩放
-  band.querySelectorAll(".h").forEach((h) => {
-    h.addEventListener("pointerdown", (e) => dragStart(e, "resize", h.dataset.h));
-  });
-  $("btnBandReset").onclick = () => { clearBand(); log("提词带已恢复默认"); };
 
-  // ================= 录制审阅 =================
-  let reviewInfo = null;
-
-  function showReview(j) {
-    reviewInfo = j;
-    const canPlay = !!(j && j.final);
-    const mb = j ? (j.bytes / 1048576).toFixed(1) : "0";
-    $("rvMeta").textContent = j
-      ? `${j.parts} 片 · ${mb} MB · ${j.durationS}s`
-      : "没有拿到录像信息";
-    const errEl = $("rvErr");
-    if (j && j.error) {
-      errEl.textContent = j.error;
-      errEl.style.display = "block";
-    } else {
-      errEl.style.display = "none";
-    }
-    const v = $("rvVid");
-    if (canPlay) {
-      v.style.display = "block";
-      v.src = "/api/rec/" + j.sid + "/file";
-    } else {
-      v.style.display = "none";
-      v.removeAttribute("src");
-    }
-    $("btnKeep").style.display = canPlay ? "block" : "none";
-    $("btnDrop").textContent = canPlay ? "丢弃" : "知道了";
-    $("review").classList.add("show");
+  // ---------------- 采集 / 开始 ----------------
+  function newCapture() {
+    return new Capture(cfg, {
+      onLevel: (db) => { if (prompter) prompter.onLevel(db); },
+      onCursor: (m) => { if (prompter) prompter.onCursor(m); },
+      onState: (m) => {
+        if (m.asr && m.asr.error) toast("识别不可用：" + m.asr.error);
+      },
+      onScriptAck: (m) => {
+        if (m.text !== scriptText) return;
+        // 续读/重连时后端会把脚本再发一遍：不要重载，保留当前对齐位置
+        if (prompter.clauses.length) return;
+        prompter.loadScript(scriptText, m.clauses);
+        prompter.start();
+      },
+      onPaused: (m) => onPausedServer(m),
+      onStatus: (s) => {
+        if (s.kind === "ws-error" || s.kind === "ws-closed") toast("连接断开，正在重连…");
+        if (s.kind === "ws-open") {
+          const t = $("toast");
+          if (t.textContent.includes("连接断开")) t.classList.remove("show");
+        }
+        if (s.kind === "error") toast(s.text);
+      },
+    });
   }
 
-  function hideReview() {
-    const v = $("rvVid");
-    try { v.pause(); } catch (_) {}
-    v.removeAttribute("src");
-    try { v.load(); } catch (_) {}
-    $("review").classList.remove("show");
-    reviewInfo = null;
+  function applyScriptToPrompter(text) {
+    scriptText = text;
+    LS.set("script", text);
+    if (capture) capture.setScript(text);
+    showEdit(false);
+    if (prompter) prompter.start();
   }
 
-  $("btnKeep").onclick = () => {
-    if (reviewInfo) {
-      log("已保存：" + reviewInfo.sid + "（recordings/" + reviewInfo.sid + "/final.mp4）");
-      chip("chipRec", "已保存", "good");
-    }
-    hideReview();
-    $("setup").classList.add("show");
-  };
+  // ---------------- 自动暂停 / 继续 ----------------
+  function showResume(msg) {
+    $("resumeMsg").textContent = msg;
+    $("resume").classList.add("show");
+  }
+  function hideResume() { $("resume").classList.remove("show"); }
 
-  $("btnDrop").onclick = async () => {
-    if (!reviewInfo || !reviewInfo.final) { hideReview(); $("setup").classList.add("show"); return; }
-    const sid = reviewInfo.sid;
-    $("btnDrop").disabled = true;
+  function pauseLocal(msg) {
+    if (!running) return;
+    running = false;
+    if (capture) capture.stop();        // 停麦克风 + 关 WS；后端会关云端会话
+    $("btnRestart").classList.remove("on");
+    showResume(msg);
+  }
+
+  function onPausedServer(m) {
+    const msgs = {
+      idle: "30 秒没有读到新的口播，已自动暂停（麦克风已关闭）",
+      max: "单次已满 15 分钟，已自动暂停",
+      "no-audio": "没有收到音频，已自动暂停",
+      "client-gone": "连接已断开，已自动暂停",
+    };
+    pauseLocal(msgs[(m && m.reason) || ""] || "已自动暂停");
+  }
+
+  async function continueReading() {
+    if (running) return;
+    hideResume();
+    running = true;
+    hideBar();
+    if (!capture) capture = newCapture();
     try {
-      const res = await fetch("/api/rec/" + sid + "/discard", { method: "POST" });
-      const j = await res.json();
-      if (j.ok) {
-        log("已丢弃：" + sid);
-        chip("chipRec", "已丢弃", "");
-      } else {
-        log("丢弃失败：" + (j.error || "未知"));
-        alert("丢弃失败：" + (j.error || "未知"));
-      }
+      // 不传稿件：后端保留脚本与当前位置，只重建云端识别会话
+      await capture.start(null, "");
+      $("btnRestart").classList.add("on");
+      if (prompter) prompter.start();
     } catch (exc) {
-      log("丢弃请求失败：" + exc.message);
+      running = false;
+      showResume("继续失败：" + ((exc && exc.message) || exc));
     }
-    $("btnDrop").disabled = false;
-    hideReview();
-    $("setup").classList.add("show");
+  }
+  $("btnContinue").onclick = continueReading;
+
+  async function startReading() {
+    if (running) return;
+    const text = scriptEl.value.trim();
+    if (!text) { toast("先粘贴口播稿"); return; }
+    running = true;
+    hideResume();
+    hideBar();
+    scriptText = text;
+    LS.set("script", text);
+    if (!capture) capture = newCapture();
+    try {
+      await capture.start(null, text);
+      showEdit(false);
+      $("btnRestart").classList.add("on");
+      if (prompter) prompter.start();
+    } catch (exc) {
+      running = false;
+      showEdit(true);
+      showBar(false);
+      const name = exc && exc.name ? exc.name : "Error";
+      let hint = (exc && exc.message) || String(exc);
+      if (name === "NotAllowedError") hint = "麦克风被拒绝：请允许麦克风权限后重试";
+      else if (name === "NotFoundError") hint = "没有找到麦克风";
+      else if (name === "NotReadableError") hint = "麦克风被其他应用占用";
+      toast("启动失败：" + hint);
+      console.warn("start failed", exc);
+    }
+  }
+
+  // 直接粘贴就开始：paste 事件是用户手势，先同步发起采集，
+  // 等粘贴内容落进输入框后再把稿件发给后端。
+  scriptEl.addEventListener("paste", () => {
+    if (running) return;
+    hideResume();
+    if (!capture) capture = newCapture();
+    running = true;
+    hideBar();
+    const p = capture.start(null, "");
+    p.then(() => {
+      $("btnRestart").classList.add("on");
+      if (prompter) prompter.start();
+    }).catch((exc) => {
+      running = false;
+      showEdit(true);
+      showBar(false);
+      toast("启动失败：" + ((exc && exc.message) || exc));
+      console.warn("start failed", exc);
+    });
+    setTimeout(() => {
+      const text = scriptEl.value.trim();
+      if (!running) return;
+      if (!text) { toast("没有读到稿件"); return; }
+      applyScriptToPrompter(text);
+    }, 0);
+  });
+
+  $("startBtn").onclick = (event) => {
+    event.stopPropagation();  // 防止同一次点击冒泡到舞台又把工具条打开
+    startReading();
   };
 
-  // ---- 取后端配置 ----
+  // 点屏幕：朗读时显示/隐藏顶栏；显示后 5 秒没有操作会再次收起
+  $("stage").addEventListener("click", () => {
+    if (!running) return;
+    if (document.body.classList.contains("bar-hidden")) showBar(true);
+    else hideBar();
+  });
+  $("bar").addEventListener("pointerdown", () => clearTimeout(barTimer));
+  $("bar").addEventListener("pointerup", () => { if (running) scheduleHideBar(); });
+  $("bar").addEventListener("pointercancel", () => { if (running) scheduleHideBar(); });
+  $("bar").addEventListener("input", () => { if (running) scheduleHideBar(); });
+
+  // ---------------- 重来：回到第一句，重建云端识别任务 ----------------
+  $("btnRestart").onclick = () => {
+    if (!running || !prompter) return;
+    if (capture) capture.resetTo(0);
+    prompter.onCursor({p: 0, rewound: true, frozen: true, manual: true});
+  };
+
+  // ---------------- 初始化 ----------------
   async function loadCfg() {
     try {
       cfg = await (await fetch("/api/config", { cache: "no-store" })).json();
     } catch (exc) {
-      log("拿不到 /api/config：" + exc.message);
+      toast("拿不到后端配置：" + exc.message);
     }
-    prompter = new Prompter(cfg.prompt, els);
-    prompter.setLead(parseInt(LS.get("lead", "3"), 10));
+    prompter = new Prompter({...cfg.audio, ...cfg.prompt}, els);
+    const saved = LS.get("script", "");
+    if (saved) { scriptEl.value = saved; $("startBtn").classList.add("show"); }
     applyPrefs();
-    log("配置就绪，WebSocket 端口 " + (location.protocol === "https:"
-        ? cfg.wsPortPublic : cfg.wsPort));
+    showEdit(true);
   }
 
-  // ---- 开始 ----
-  async function start() {
-    scriptText = scriptEl.value.trim();
-    if (!scriptText) { alert("先粘一段口播稿"); return; }
-    LS.set("script", scriptText);
-
-    // 把当前音源选择交给 Capture：mac 时它只录视频轨、也不推 PCM
-    cfg.audio = Object.assign({}, cfg.audio, { source: srcSel.value });
-
-    // getUserMedia 必须由这次点击同步触发，中间不能有 await
-    capture = new Capture(cfg, {
-      onLevel: (db) => {
-        prompter.onLevel(db);
-        chip("chipLvl", "电平 " + db.toFixed(0) + "dB", db > -30 ? "good" : "");
-      },
-      onCursor: (m) => { if (!paused) prompter.onCursor(m); },
-      onChunk: (m) => { lastChunk = m.asr; },
-      onState: (m) => { lastState = m; updateHud(m); },
-      onRec: (m) => {
-        if (m.t === "local") chip("chipRec", "录像 " + m.seq + " 片", "");
-        else if (m.discarded) chip("chipRec", "已丢弃", "");
-        else if (m.seq < 0) chip("chipRec", m.error ? "拼接有问题" : "录像完成",
-                                 m.error ? "bad" : "good");
-        else chip("chipRec", "已收 " + m.parts + " 片", m.error ? "bad" : "");
-        if (m.error) log("录像：" + m.error);
-      },
-      // 停止后等这一下：拿到成品信息才弹审阅面板
-      onRecDone: (j) => { showReview(j); },
-      onScriptAck: (m) => {
-        prompter.loadScript(scriptText, m.clauses);
-        log("后端已建索引：" + m.chars + " 字 / " + m.clauses.length + " 句");
-      },
-      onStatus: (s) => {
-        log(s.text);
-        if (s.kind === "ws-open") chip("chipWs", "已连接", "good");
-        if (s.kind === "ws-closed" || s.kind === "ws-error") chip("chipWs", "连接断开", "bad");
-        if (s.kind === "asr-ready") chip("chipAsr", s.text.replace("识别就绪：", ""), "good");
-        if (s.kind === "rec-off" || s.kind === "rec-error") chip("chipRec", "录像异常", "bad");
-      },
-    });
-
-    try {
-      $("kv").textContent = "正在申请权限……";
-      const st = await capture.start($("cam"), scriptText);
-      prompter.loadScript(scriptText, []);     // 先占位，等 script 回声再填真句
-      prompter.start();
-      $("setup").classList.remove("show");
-      $("ctrl").style.display = "flex";
-      kv.textContent = JSON.stringify(st, null, 1);
-      chip("chipAsr", "识别加载中", "");
-      log("采集就绪 " + st.video.width + "×" + st.video.height +
-          "@" + (st.video.frameRate || "?") + "fps  " + st.mime);
-    } catch (exc) {
-      const name = exc && exc.name ? exc.name : "Error";
-      let hint = exc.message || String(exc);
-      if (name === "NotAllowedError") {
-        hint = "被拒绝。可能是：非 HTTPS 页面 / 权限被拒 / 不在用户手势里。\n" +
-               "去「设置-Safari-相机与麦克风」确认，或换 Tailscale 的 https 域名。";
-      } else if (name === "NotReadableError") {
-        hint = "设备被占用：把后台的相机/微信/相机 App 都关掉再试。";
-      }
-      kv.textContent = name + ": " + hint;
-      log("启动失败 " + name + "：" + hint);
-      alert("启动失败：" + name + "\n" + hint);
-    }
-  }
-
-  let lastChunk = "";
-  function updateHud(m) {
-    const a = m.asr || {}, al = m.align || {};
-    // 后端跟不上会丢块，这是最要紧的告警
-    if (a.dropped > 0) chip("chipAsr", "跟不上，丢了 " + a.dropped + " 块", "bad");
-    else if (a.rtf) chip("chipAsr", "RTF " + a.rtf.toFixed(2) + " · " +
-           (a.meanMs || 0) + "ms", a.rtf < 0.5 ? "good" : "");
-    const total = (al.progress || 0);
-    $("meterP").style.width = (Math.min(1, total) * 100).toFixed(1) + "%";
-  }
-
-  // ---- 控件 ----
-  $("btnStart").onclick = start;
-  $("btnResume").onclick = () => { $("setup").classList.remove("show"); };
-  $("btnSetup").onclick = () => { $("setup").classList.add("show"); };
-  $("btnStop").onclick = async () => {
-    const hadRec = !!(capture && capture.recSid);
-    const sidAtStop = capture ? capture.recSid : "";
-    if (capture) await capture.stop();
-    if (prompter) prompter.stop();
-    chip("chipWs", "已停止", "");
-    if (!hadRec) {
-      log("已停止（本次没有录像）");
-      $("setup").classList.add("show");
-      return;
-    }
-    log("已停止，正在拼接录像 " + sidAtStop + " …");
-    chip("chipRec", "拼接中…", "");
-    // 正常情况下 onRecDone 会弹审阅面板；万一没回调（异常/超时）也要给个出口
-    setTimeout(() => {
-      if (!$("review").classList.contains("show")) {
-        log("没等到拼接结果，直接回到设置");
-        $("setup").classList.add("show");
-      }
-    }, 12000);
-  };
-  $("btnReset").onclick = () => {
-    if (capture) capture.resetTo(0);
-    if (prompter) { prompter.disp = 0; prompter.velocity = 0; }
-    log("已重置到第 1 句");
-  };
-  $("btnPause").onclick = () => {
-    paused = !paused;
-    $("btnPause").textContent = paused ? "继续" : "暂停";
-    $("btnPause").className = "pill" + (paused ? " on" : "");
-    log(paused ? "已暂停跟随（稿子可手动看）" : "已恢复跟随");
-  };
-
-  // ---- 跑道条：显示外推位置 ----
-  setInterval(() => {
-    if (!prompter || !prompter.running) return;
-    const info = prompter.info();
-    const total = prompter.normTotal() || 1;
-    $("meterD").style.left = (Math.min(1, info.disp / total) * 100).toFixed(1) + "%";
-    if (lastState && lastState.asr && lastState.asr.rtf) {
-      $("chipLvl").textContent = "电平 " + info.dbfs.toFixed(0) + "dB / 门限 " +
-        info.gateDb.toFixed(0) + (info.frozen ? " · 停" : "");
-    }
-  }, 200);
-
-  // 回前台要重新申请屏幕常亮（切后台时会被自动释放）
-  document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && capture && capture._shouldRun) capture._keepAwake();
-  });
-
-  // 转屏：横竖屏各有一套尺寸记忆，方向一变就换那一套；同方向内只夹回视口。
-  let lastLandscape = isLandscape();
   addEventListener("resize", () => {
-    const now = isLandscape();
-    if (now !== lastLandscape) {
-      lastLandscape = now;
-      restoreBand();                       // 换方向 → 载入该方向的一套（没有就回默认自适应）
-      return;
+    if (prompter) {
+      prompter.measure();
+      if (prompter.curIdx >= 0) prompter.scrollTo(prompter.curIdx, false);
     }
-    if (!LS.get(bandKey(), "")) return;
-    const b = bandBox(), vw = innerWidth, vh = innerHeight;
-    setBand({
-      x: Math.max(0, Math.min(b.x, vw - BAND_MIN_W)),
-      y: Math.max(0, Math.min(b.y, vh - BAND_MIN_H)),
-      w: Math.max(BAND_MIN_W, Math.min(b.w, vw)),
-      h: Math.max(BAND_MIN_H, Math.min(b.h, vh)),
-    });
-    saveBand();
   });
+
+  // 切后台/锁屏：立即停（前端主动停，后端 1.5 秒后也会关云端会话）
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden && running) pauseLocal("页面切到后台，已自动暂停");
+  });
+  addEventListener("pagehide", () => { if (capture) capture.stop(); });
 
   loadCfg();
-  // 把本机偏好的音源推给服务端（服务端是单例，重启后要重新同步一次）
-  applyAudioSource();
 })();
 </script>
 </body>

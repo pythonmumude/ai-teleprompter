@@ -1,19 +1,9 @@
 #!/usr/bin/env python3
 """增量对齐：把流式 ASR 吐出的增量文本，映射到稿件的第几个字。
 
-为什么需要这个：
-    流式 Paraformer 每 600ms 只吐「这一块新识别出来的字」，**没有时间戳**。
-    而提词器要的是「现在读到哪了」。所以唯一的办法是把识别文本和稿件对齐。
-
-四条设计原则（都是踩坑换来的）：
-    1. 屏幕上永远显示**稿件原文**，ASR 文本只用来定位 —— 错字不会上屏。
-    2. **单调不回退**：指针只往前走。跳错一句比慢半拍难看得多。
-    3. **低置信就不动**。宁可等下一块，也不猜 —— 猜错一次后面全乱。
-    4. 回读（人把上一句重读）走**独立的回退路径 + 投票**，不污染主路径的单调性。
-
-对齐用的不是「精确匹配」而是「拼音匹配」：
-    ASR 必然有同音误识（"自律" → "自理"），精确匹配在第一个错字就崩。
-    所以主键是**不带声调**的拼音（去声调是为了避开 ASR 的调值误差）。
+云端累计文本先去除已读片段，再匹配当前位置和全文唯一短语。
+正常跟读允许逐字推进。回读看新语音证据，模糊回读保留连续投票。
+拼音容忍同音错字，所有偏移均指向稿件原文，识别文本不上屏。
 """
 from __future__ import annotations
 
@@ -256,9 +246,9 @@ class _Hit:
 # ---------------------------------------------------------------------------
 
 class Aligner:
-    """单调不回退的滑窗 LCS 对齐器。
+    """支持跳读、回读和滑窗 LCS 兜底的增量对齐器。
 
-    每收到一块 ASR 增量文本，就在 [p-pad, p+look) 里找「最像缓冲区的那个位置」，
+    顺读和全文唯一短语都未命中时，在 [p-pad, p+look) 里找「最像缓冲区的那个位置」，
     找到就把指针推到「确实对上过的最后一个字」。
     """
 
@@ -273,10 +263,116 @@ class Aligner:
         self._accepted = False
         self._max_clause = -1
         self._rewind_vote: dict[int, int] = {}
+        # 修订整句可能把"已经读过的前缀"一起送进缓冲。这些字在缓冲里时必须
+        # 禁止回读判定，否则回扫会把它当成"用户在重读上一句"而误回退。
+        self._tainted = 0
+
+        self._last_partial = ""
+        self._partial_key = None
+        self._used = 0
+        self._pause_ms = 0
+        self.last_debug: dict = {}
 
     # ---------------- 对外接口 ----------------
 
+    def feed_partial(self, text: str, key, pause_ms: int = 0) -> AlignResult:
+        """云端累计假设。只重算尚未接受的尾巴，已确认的文字不参与回读。"""
+        norm, _ = normalize(text)
+        new_sentence = key != self._partial_key
+        if new_sentence:
+            self._last_partial = ""
+            self._used = 0
+            self._partial_key = key
+        prev, self._last_partial = self._last_partial, norm
+        if not norm or norm == prev:
+            self.last_debug = {"key": key, "revised": False, "used": self._used,
+                               "tail_len": 0, "buf_len": len(self._buf),
+                               "pause_ms": pause_ms, "reason": "empty_or_dup"}
+            return self._payload(conf=0, advanced=0, waiting=True)
+        if pause_ms >= 800:
+            # 同一句里换气再读时，旧内容只用于去重，不与新语音拼成跳读证据。
+            self._pause_ms = pause_ms
+            self._used = max(self._used, len(prev))
+            self._consume(len(self._buf))
+            self._rewind_vote.clear()
+            self._miss = self._stall = 0
+        revised = not norm.startswith(prev)
+        matched_boundary = False
+        if revised:
+            # 改字、插字、删字都可能使已读部分长度变化。用最近读过的
+            # 原文在新假设中找边界。只在已读位置附近查找，避免吞掉真重读。
+            for size in range(min(8, self._used, self.p), 2, -1):
+                ends = [end for end in range(max(size, self._used - 4),
+                                             min(len(norm), self._used + 4) + 1)
+                        if norm[end-size:end] == self.index.norm[self.p-size:self.p]]
+                if ends:
+                    self._used = min(ends, key=lambda end: abs(end - self._used))
+                    matched_boundary = True
+                    break
+        start = self._used if revised or new_sentence else max(len(prev), self._used)
+        tail = norm[start:]
+        if not tail:
+            if revised:
+                self._consume(len(self._buf))
+            hit = self._forward_unique_fallback(norm) if self._pause_ms == 0 else None
+            if hit is not None:
+                self._used = len(norm)
+                self.last_debug = {"key": key, "revised": revised, "used": self._used,
+                                   "tail_len": 0, "buf_len": len(self._buf),
+                                   "pause_ms": pause_ms, "reason": "forward_unique_fallback"}
+                return hit
+            self.last_debug = {"key": key, "revised": revised, "used": self._used,
+                               "tail_len": 0, "buf_len": len(self._buf),
+                               "pause_ms": pause_ms, "reason": "no_tail"}
+            return self._payload(conf=0, advanced=0, waiting=True)
+        # 若已在当前已读边界精确切出新尾巴，则尾巴属于新语音，不应因前文修订被锁死回读。
+        result = self.feed(tail, replace=revised or new_sentence,
+                           tainted=revised and not matched_boundary)
+        if (result.waiting and not result.advanced and not result.rewound
+                and self._pause_ms == 0):
+            hit = self._forward_unique_fallback(norm)
+            if hit is not None:
+                result = hit
+        if result.advanced or result.rewound:
+            self._used = len(norm) - len(self._buf)
+        if result.advanced or result.rewound or len(self._buf) >= 12:
+            self._pause_ms = 0
+        self.last_debug = {
+            "key": key, "revised": revised, "used": self._used,
+            "tail_len": len(tail), "buf_len": len(self._buf),
+            "pause_ms": pause_ms,
+            "reason": "waiting" if result.waiting else ("low" if result.low else "ok"),
+        }
+        return result
+
+    def _forward_unique_fallback(self, norm: str) -> AlignResult | None:
+        """已读边界漂移导致未消费尾巴过短，但当前句尾存在长唯一前向匹配时直接追上。
+        绝不回退，不匹配重复短语，且不在真实停顿后启用。
+        """
+        tail = norm[-12:]
+        if len(tail) < 6:
+            return None
+        script = self.index.norm
+        for start in range(len(tail) - 6 + 1):
+            phrase = tail[start:]
+            pos = script.find(phrase)
+            if pos < 0:
+                continue
+            if script.find(phrase, pos + 1) >= 0:
+                return None
+            end = pos + len(phrase)
+            if end > self.p and pos >= self.p - 4 and end - self.p <= self.cfg.reacquire_look:
+                if pos > self.p + 3:
+                    return self._relocate(end, 1.0, phrase)
+                self._consume(len(self._buf))
+                return self._commit(end, conf=1.0, asr_text=phrase)
+        return None
+
     def reset(self, p: int = 0) -> None:
+        self._pause_ms = 0
+        self._last_partial = ""
+        self._partial_key = None
+        self._used = 0
         self.p = max(0, min(p, len(self.index.norm)))
         self._buf.clear()
         self._buf_syl.clear()
@@ -285,6 +381,7 @@ class Aligner:
         self._accepted = False
         self._max_clause = self.index.clause_at(self.p) if self.p else -1
         self._rewind_vote.clear()
+        self._tainted = 0
 
     def jump_to_clause(self, clause: int) -> AlignResult:
         """手动跳到某一句（前端「重置位置」用）。"""
@@ -298,18 +395,54 @@ class Aligner:
         n = len(self.index.norm)
         return self.p / n if n else 0.0
 
-    def feed(self, asr_text: str) -> AlignResult:
-        """喂一块 ASR 增量文本。返回对齐结果（可能什么都没动）。"""
+    def feed(self, asr_text: str, replace: bool = False,
+             tainted: bool | None = None) -> AlignResult:
+        """喂一块 ASR 增量文本。返回对齐结果（可能什么都没动）。
+
+        replace=True：这一块是修订后的整句（或尾巴），先清掉旧缓冲再喂。
+        不能把修订前喂过、但还没被对齐器消化的错字留在缓冲里。
+        tainted=True：这块替换文本可能带着"已经读过的前缀"（同句修订重送整句时
+        常见）。这类缓冲不能参与回读判定，否则回扫会把它误认成用户在重读上一句。
+        tainted=None 时跟随 replace（直接调用时按最保守的方式处理）。
+        """
         cfg = self.cfg
+        if tainted is None:
+            tainted = replace
         asr_norm, _ = normalize(asr_text)
+        if replace:
+            # 修订后的新尾巴可能频繁到来；只清内容，不清连续失败计数，
+            # 否则一直修订、一直对不上时，宽搜会被无限推迟。
+            self._buf.clear()
+            self._buf_syl.clear()
+            self._rewind_vote.clear()
+            self._tainted = 0
         if asr_norm:
             self._buf.extend(asr_norm)
             self._buf_syl.extend(syllables(asr_norm))
             if len(self._buf) > cfg.buf_max:
-                del self._buf[:len(self._buf) - cfg.buf_max]
-                del self._buf_syl[:len(self._buf_syl) - cfg.buf_max]
+                drop = len(self._buf) - cfg.buf_max
+                del self._buf[:drop]
+                del self._buf_syl[:drop]
+                self._tainted = max(0, self._tainted - drop)
+            if replace:
+                # 整句重送时无法区分哪些字已经确认过，先整段按"旧前缀"处理；
+                # 等这批字被消费或自然滚出缓冲后，再恢复正常回读检测。
+                # 新的一句（sentence_id 变化）是干净尾巴，tainted=False 不阻塞回读。
+                self._tainted = len(self._buf) if tainted else 0
 
-        if len(self._buf) < cfg.min_buf:
+        # 顺读先试当前位置，允许稳定跟读时逐字更新。短词绝不用于远跳。
+        n = len(self._buf)
+        if n and (self.p or n >= cfg.min_buf):
+            if (self.index.norm.startswith("".join(self._buf), self.p)
+                    or self.index.syl[self.p:self.p+n] == self._buf_syl):
+                self._consume(n)
+                return self._commit(self.p+n, conf=1, asr_text=asr_text,
+                                    max_step=n)
+        if n >= 4 or (n == 3 and self._pause_ms >= 800):
+            hit = self._anchor(asr_text)
+            if hit is not None:
+                return hit
+        if n < cfg.min_buf:
             # 缓冲区还不够长，这一块先攒着。**这不是失败**，不能算进低置信率，
             # 否则调试页会把"正常空等"误报成"对齐不稳"。
             return self._payload(conf=0.0, advanced=0, asr_text=asr_text, waiting=True)
@@ -319,18 +452,29 @@ class Aligner:
                          min(len(self.index.norm), self.p + cfg.look))
 
         # ---- 2) 回读检测：只在主搜索不满意时做，且严格往指针之前找 ----
-        if fwd.score < cfg.hi and len(self._buf) >= cfg.rewind_min_buf and self.p > 0:
-            back = self._scan(max(0, self.p - cfg.back_look), self.p)
+        if (fwd.score < cfg.hi and len(self._buf) >= cfg.rewind_min_buf
+                and self.p > 0 and self._tainted == 0):
+            back_lo = 0 if self._miss >= cfg.miss_limit else max(0, self.p - cfg.back_look)
+            back = self._scan(back_lo, self.p)
+            # 缓冲前段若混入旧口癖/停顿词，用最新 10 字尾巴再测一次，避免稀释回读分数。
+            if back.score < cfg.rewind_score and len(self._buf) > 10:
+                saved_b, saved_s = self._buf, self._buf_syl
+                self._buf, self._buf_syl = saved_b[-10:], saved_s[-10:]
+                try:
+                    tail_back = self._scan(back_lo, self.p)
+                finally:
+                    self._buf, self._buf_syl = saved_b, saved_s
+                if tail_back.score > back.score:
+                    back = tail_back
             if (back.score >= cfg.rewind_score and back.score > fwd.score + 0.05
                     and back.last_j >= 0):
                 c = self.index.clause_at(back.s)
                 if c < self.index.clause_at(self.p):
-                    self._rewind_vote[c] = self._rewind_vote.get(c, 0) + 1
-                    if self._rewind_vote[c] >= cfg.rewind_votes:
-                        # 连续两次确认 → 认为是回读，回退到该句起点
-                        self.reset(self.index.clause_start_norm(c))
-                        return self._payload(conf=back.score, advanced=0, rewound=True,
-                                             asr_text=asr_text)
+                    votes = self._rewind_vote.get(c, 0) + self._rewind_vote.get(c - 1, 0) + 1
+                    self._rewind_vote[c] = votes
+                    if votes >= cfg.rewind_votes:
+                        return self._relocate(back.s + back.last_j + 1,
+                                              back.score, asr_text)
                     # 只看一次不算，等下一块再确认
                     return self._payload(conf=back.score, advanced=0, low=True,
                                          asr_text=asr_text)
@@ -346,6 +490,9 @@ class Aligner:
             self._accepted = True
             return self._commit(new_p, conf=fwd.score, asr_text=asr_text)
 
+        if n < cfg.accept_min_buf and (fwd.s != self.p or fwd.score < 1):
+            return self._payload(conf=fwd.score, advanced=0, waiting=True,
+                                 asr_text=asr_text)
         if fwd.score >= cfg.mid:
             # 半信半疑（或缓冲太短）：只推进「从缓冲区第一个字开始连续命中」
             # 的那一段。不按比例猜 —— 猜出来的位置没有任何依据。
@@ -358,22 +505,81 @@ class Aligner:
                                 asr_text=asr_text, low=fwd.score < cfg.hi)
 
         # ---- 4) 连续低分 → 放大搜索范围重定位（跳读、漏读、中途接话）----
-        self._miss += 1
-        if self._miss < cfg.miss_limit:
+        if self._miss + 1 < cfg.miss_limit:
+            self._miss += 1
             return self._payload(conf=fwd.score, advanced=0, low=True, asr_text=asr_text)
-
-        wide = self._scan(self.p, min(len(self.index.norm), self.p + cfg.reacquire_look))
-        if wide.score >= cfg.reacquire_score and wide.last_j >= 0:
-            new_p = wide.s + wide.last_j + 1
-            if new_p > self.p:
-                self._consume(len(self._buf))
-                self._miss = 0
-                self._accepted = True
-                return self._commit(new_p, conf=wide.score, asr_text=asr_text,
-                                    reacquired=True)
-        return self._payload(conf=fwd.score, advanced=0, low=True, asr_text=asr_text)
+        return self._failed(conf=fwd.score, asr_text=asr_text, count_stall=False)
 
     # ---------------- 内部 ----------------
+
+    def _relocate(self, end: int, score: float, text: str) -> AlignResult:
+        # 移动到实际匹配末端。不要 reset 整个云端句子，后面还会收到它的增量。
+        self._consume(len(self._buf))
+        self._rewind_vote.clear()
+        self._miss = self._stall = 0
+        if end < self.p:
+            self.p = end
+            return self._payload(conf=score, advanced=0, rewound=True, asr_text=text)
+        return self._commit(end, conf=score, asr_text=text,
+                            reacquired=True, max_step=end - self.p)
+
+    def _anchor(self, text: str) -> AlignResult | None:
+        """最新短语为全文唯一原文（或长拼音唯一匹配）时，跳过失败计数。重复短语只允许原地续读。"""
+        tail = "".join(self._buf[-12:])
+        script = self.index.norm
+        minimum = 3 if self._pause_ms >= 800 and len(tail) == 3 else 4
+        for start in range(len(tail) - minimum + 1):
+            phrase = tail[start:]
+            pos = script.find(phrase)
+            if pos < 0:
+                continue
+            end = pos + len(phrase)
+            if len(phrase) == 3:
+                # 短停只放宽附近的唯一句首。长停后可从远处重新开读。
+                if (pos != self.index.clause_start_norm(self.index.clause_at(pos))
+                        or (self._pause_ms < 2000 and abs(pos - self.p) > self.cfg.max_step)):
+                    continue
+            if script.find(phrase, pos + 1) >= 0:
+                return self._payload(conf=0, advanced=0, waiting=True, asr_text=text)
+            if end <= self.p:
+                if self._tainted:
+                    return None
+                required = minimum if self._pause_ms >= 800 else self.cfg.rewind_min_buf
+                if end == self.p:
+                    return self._payload(conf=0, advanced=0, waiting=True, asr_text=text)
+                if len(phrase) < required:
+                    # 短精确后缀不足以直接回读，先继续尝试更长的拼音唯一匹配或模糊回读。
+                    break
+            if pos > self.p + 3 or end < self.p:
+                return self._relocate(end, 1, text)
+            self._consume(len(self._buf))
+            return self._commit(end, conf=1, asr_text=text)
+        # 精确原文未命中时，用 6 字以上拼音唯一后缀兜底（容忍云端同音错字，支持跨全文立刻回读）。
+        syl_tail = self._buf_syl[-12:]
+        syl_min = 4 if self._pause_ms >= 800 else self.cfg.rewind_min_buf
+        if len(syl_tail) >= syl_min:
+            script_syl = self.index.syl
+            n_script = len(script_syl)
+            for start in range(len(syl_tail) - syl_min + 1):
+                sub = syl_tail[start:]
+                k = len(sub)
+                hits = [i for i in range(n_script - k + 1)
+                        if script_syl[i:i + k] == sub]
+                if not hits:
+                    continue
+                if len(hits) > 1:
+                    return None
+                pos = hits[0]
+                end = pos + k
+                if end <= self.p:
+                    if self._tainted or end == self.p:
+                        return None
+                    return self._relocate(end, 1, text)
+                if pos > self.p + 3:
+                    return self._relocate(end, 1, text)
+                self._consume(len(self._buf))
+                return self._commit(end, conf=1, asr_text=text)
+        return None
 
     def _consume(self, n: int) -> None:
         """吃掉缓冲区前 n 个字。ASR 的增量是不重叠的，接受后即可丢弃；
@@ -381,27 +587,60 @@ class Aligner:
         n = max(0, min(n, len(self._buf)))
         del self._buf[:n]
         del self._buf_syl[:n]
+        self._tainted = max(0, self._tainted - n)
 
     def _stalled(self, *, conf: float, asr_text: str) -> AlignResult:
-        """没有推进。连续太多次就把缓冲清掉，重新和稿件对表。"""
+        """没有推进：和低分一样计入失败，够次数后允许宽搜重定位。"""
+        return self._failed(conf=conf, asr_text=asr_text, count_stall=True)
+
+    def _failed(self, *, conf: float, asr_text: str, count_stall: bool) -> AlignResult:
+        """本块没有推进。
+
+        为什么宽搜必须放在这里，而不是只放在低分分支：
+            指针落后一段时，正常窗口和目标文本常常只重叠一部分，分数会落在
+            [mid, hi)。旧逻辑进入"确认前缀"分支后在原地 stall，_miss 涨了也
+            永远走不到低分分支的宽搜；稿子越靠近末尾，越没有足够的新字把分数
+            压到 mid 以下，于是永久卡死。
+        """
+        cfg = self.cfg
         self._miss += 1
-        self._stall += 1
-        if self._stall >= self.cfg.stall_limit:
+        if count_stall:
+            self._stall += 1
+        if self._miss >= cfg.miss_limit and self._buf:
+            wide = self._scan(self.p,
+                              min(len(self.index.norm), self.p + cfg.reacquire_look))
+            if wide.score >= cfg.reacquire_score and wide.last_j >= 0:
+                new_p = wide.s + wide.last_j + 1
+                if new_p > self.p:
+                    # 短缓冲的宽搜更容易误命中，保持原来的 40 字上限；
+                    # 缓冲够长且高置信时允许直接跨过整段滞后（大块输入/稿尾）。
+                    step = (cfg.reacquire_look if len(self._buf) >= cfg.accept_min_buf
+                            else cfg.max_step)
+                    self._consume(len(self._buf))
+                    self._miss = 0
+                    self._stall = 0
+                    self._accepted = True
+                    return self._commit(new_p, conf=wide.score, asr_text=asr_text,
+                                        reacquired=True, max_step=max(cfg.max_step, step))
+        if count_stall and self._stall >= cfg.stall_limit:
             self._buf.clear()
             self._buf_syl.clear()
+            self._tainted = 0
             self._stall = 0
         return self._payload(conf=conf, advanced=0, low=True, asr_text=asr_text)
 
     def _commit(self, new_p: int, *, conf: float, asr_text: str,
-                low: bool = False, reacquired: bool = False) -> AlignResult:
+                low: bool = False, reacquired: bool = False,
+                max_step: int | None = None) -> AlignResult:
         """单调 + 限速之后落地指针。"""
         cfg = self.cfg
         prev = self.p
         new_p = max(new_p, self.p)                              # 不回退
-        new_p = min(new_p, self.p + cfg.max_step)               # 不跳飞
+        new_p = min(new_p, self.p + (cfg.max_step if max_step is None else max_step))
         new_p = min(new_p, len(self.index.norm))
         self.p = new_p
         if self.p > prev:
+            self._rewind_vote.clear()
             self._stall = 0
             self._miss = 0
             self._accepted = True
@@ -433,7 +672,8 @@ class Aligner:
             if m == 0:
                 continue
             score = m / n
-            if score > best.score:
+            if score > best.score or (score == best.score and
+                                      abs(s - self.p) < abs(best.s - self.p)):
                 best = _Hit(score, s, last_j)
         return best
 

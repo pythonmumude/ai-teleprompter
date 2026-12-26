@@ -1,29 +1,22 @@
 #!/usr/bin/env python3
-"""入口：把 HTTP、WebSocket、ASR 线程、对齐、录像拼起来。
+"""入口：把 HTTP、WebSocket、云端 ASR、对齐拼起来。
 
-端口布局（为什么要两个端口）：
-    8787  HTTP  —— 网页、稿件、录像分片上传、调试状态
-    8788  WS    —— 上行音频、下行游标
-    分成两个是因为录像分片有 4MB，跟音频共用一条 TCP 会把音频堵在后面。
-
-Tailscale 把它们映射成：
-    https://<机器>.<tailnet>.ts.net:8443/   → 127.0.0.1:8787
-    wss://<机器>.<tailnet>.ts.net:8444/     → 127.0.0.1:8788
-
-在本机上调试不用装 Tailscale —— Safari 认为 localhost 是安全上下文，
-直接开 http://127.0.0.1:8787/ 就能拿摄像头和麦克风，整条链路都能验。
+端口布局：
+    8899  HTTP  —— 网页、稿件、状态
+    8900  WS    —— 上行音频、下行游标
+本机调试直接开 http://127.0.0.1:8899/（localhost 算安全上下文）。
+线上由 nginx 在 443 做 HTTPS 反代：页面 / 与 WebSocket /ws 都走同一个域名。
 
 跑法：
-    ~/.venvs/funasr/bin/python server/main.py
-    ~/.venvs/funasr/bin/python server/main.py --script 稿子.txt   # 锁定稿件
-    ~/.venvs/funasr/bin/python server/main.py --dry               # 不加载模型，只调界面
+    python3 server/main.py
+    python3 server/main.py --script 稿子.txt   # 预置稿件并锁定
+    python3 server/main.py --dry               # 不连接云端 ASR，只调界面/接口
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
 import os
-import shutil
 import signal
 import sys
 
@@ -37,51 +30,38 @@ from server.session import Session, load_config  # noqa: E402
 from server.web import WebServer  # noqa: E402
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-TAILSCALE_CLI = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 
 
-def find_tailscale() -> str:
-    if os.path.exists(TAILSCALE_CLI):
-        return TAILSCALE_CLI
-    return shutil.which("tailscale") or ""
+def load_dotenv(path: str) -> None:
+    """最小 .env 读取：KEY=VALUE，只补齐环境里没有的项。"""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip('"').strip("'")
+                if k and k not in os.environ:
+                    os.environ[k] = v
+    except OSError:
+        pass
 
 
 def banner(sess: Session, http: WebServer, ws_port: int) -> None:
-    h, w = sess.cfg["http"], sess.cfg["ws"]
+    h = sess.cfg["http"]
+    prov = sess.cfg.get("asr", {}).get("provider", "aliyun")
     print()
     print("=" * 68)
-    print("  AI 实时跟读提词器（本地 FunASR，局域网内，不上公网）")
+    print(f"  AI 实时跟读提词器（ASR: {prov}）")
     print("=" * 68)
-    print(f"  本机自测（Mac 上直接开，localhost 算安全上下文）:")
-    print(f"    提词页   http://127.0.0.1:{h['port']}/")
-    print(f"    探针页   http://127.0.0.1:{h['port']}/probe.html")
-    print(f"    调试页   http://127.0.0.1:{h['port']}/debug.html")
-    print(f"  WebSocket  ws://127.0.0.1:{ws_port}/")
-    print()
-
-    ts = find_tailscale()
-    if ts:
-        print("  手机要用 https，先把两条映射挂上（只需一次，--bg 会持久化）:")
-        print(f"    {ts} serve --bg --https={h.get('public_port', 8443)} "
-              f"http://127.0.0.1:{h['port']}")
-        print(f"    {ts} serve --bg --https={w.get('public_port', 8444)} "
-              f"http://127.0.0.1:{ws_port}")
-        print(f"    查看地址：{ts} serve status")
-        print(f"    手机访问：https://<机器名>.<tailnet>.ts.net:"
-              f"{h.get('public_port', 8443)}/")
-    else:
-        print("  ⚠️  没找到 Tailscale。手机端必须 HTTPS，两条路：")
-        print("     1) 装 Tailscale（Mac + iPhone 同一账号，后台开 MagicDNS")
-        print("        与 HTTPS Certificates），再用 tailscale serve 映射")
-        print("     2) 退回 mkcert 自签证书 + iPhone 装根证书")
-    cfg = sess.cfg
-    print()
-    print(f"  ASR    {cfg['asr']['model']} @ {cfg['asr']['device']}"
-          f"（chunk {cfg['audio']['chunk_ms']}ms）")
-    print(f"  录像   {cfg['record']['width']}×{cfg['record']['height']}"
-          f" @{cfg['record']['fps']}fps，每 {cfg['record']['timeslice_ms']}ms 一片 → "
-          f"{os.path.relpath(sess.rec.root, ROOT)}/")
-    print(f"  稿件   {'已锁定 ' + str(len(sess.script_text)) + ' 字' if sess.script_text else '等手机端推送'}")
+    print(f"  本机提词页  http://127.0.0.1:{h['port']}/")
+    print(f"  WebSocket   ws://127.0.0.1:{ws_port}/")
+    print("  线上访问    https://<服务器公网IP>/  （nginx 443 → 8899 / /ws → 8900）")
+    print(f"  ASR         {prov} / {sess.cfg['asr'].get('model', '')}"
+          f"（chunk {sess.cfg['audio']['chunk_ms']}ms）")
+    print(f"  稿件        {'已锁定 ' + str(len(sess.script_text)) + ' 字' if sess.script_text else '等网页端粘贴'}")
     print("=" * 68)
     print("  Ctrl+C 停止")
     print()
@@ -91,15 +71,13 @@ async def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default=os.path.join(ROOT, "config.json"))
     ap.add_argument("--script", default="", help="预置稿件文件（会锁定，不被网页覆盖）")
-    ap.add_argument("--dry", action="store_true", help="不加载 ASR 模型，只调界面")
-    ap.add_argument("--device", default="", help="覆盖 config 里的 asr.device")
+    ap.add_argument("--dry", action="store_true", help="不连接云端 ASR，只调界面")
     args = ap.parse_args()
 
+    load_dotenv(os.path.join(ROOT, ".env"))
     cfg = load_config(args.config)
-    if args.device:
-        cfg["asr"]["device"] = args.device
 
-    sess = Session(cfg)
+    sess = Session(cfg, allow_asr=not args.dry)
     if args.script:
         with open(args.script, encoding="utf-8") as fh:
             info = sess.set_script(fh.read(), locked=True)
@@ -115,7 +93,7 @@ async def main() -> int:
     if not args.dry:
         sess.start()
     else:
-        print("（--dry：跳过 ASR 模型加载，音频会被收下但没有识别结果）")
+        print("（--dry：不连接云端 ASR，收音频也不会有识别结果）")
 
     async def handler(ws) -> None:
         q = sess.subscribe()
@@ -130,10 +108,10 @@ async def main() -> int:
 
         task = asyncio.create_task(pump())
         try:
-            # 新连接先把现状推过去：稿件 + 就绪信息 + 状态快照
-            await ws.send(P.dumps(P.hello_ack(cfg["asr"]["model"],
-                                              sess.asr.stats().device or cfg["asr"]["device"],
-                                              cfg["audio"]["chunk_ms"])))
+            await ws.send(P.dumps(P.hello_ack(
+                cfg["asr"]["model"],
+                sess.asr.stats().device or cfg["asr"].get("provider", "aliyun"),
+                cfg["audio"]["chunk_ms"])))
             if sess.script_text and sess.index:
                 await ws.send(P.dumps(P.script_ack(
                     sess.script_text, len(sess.script_text),
@@ -151,10 +129,7 @@ async def main() -> int:
                     continue
                 kind, payload = P.parse_up(msg)
                 if kind == P.UP_HELLO:
-                    mime = str(payload.get("mime", ""))
-                    v = payload.get("video") or {}
-                    print(f"手机接入 {peer}　{mime or '无录像'}　"
-                          f"{v.get('width')}×{v.get('height')}@{v.get('frameRate')}")
+                    print(f"手机接入 {peer}")
                 elif kind == P.UP_SCRIPT:
                     if sess.script_locked:
                         await ws.send(P.dumps(P.error_msg("稿件已锁定，忽略网页推送")))
@@ -167,6 +142,8 @@ async def main() -> int:
                     m = sess.reset_position(int(payload.get("clause", 0) or 0))
                     if m:
                         sess.broadcast(m)
+                elif kind == P.UP_RESUME:
+                    sess.resume_reading()
                 elif kind == P.UP_END:
                     sess.end_utterance()
                 elif kind == P.UP_PING:
@@ -181,7 +158,7 @@ async def main() -> int:
     sock = cfg["ws"]
     async with serve(handler, sock["host"], sock["port"],
                      ping_interval=20, ping_timeout=20,
-                     max_size=4 * 1024 * 1024) as _server:
+                     max_size=4 * 1024 * 1024):
         banner(sess, http, sock["port"])
         stop = loop.create_future()
         for sig in (signal.SIGINT, signal.SIGTERM):

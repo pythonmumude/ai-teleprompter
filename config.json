@@ -2,37 +2,48 @@
   "http": {
     "host": "127.0.0.1",
     "port": 8899,
-    "public_port": 8443
+    "public_port": 443
   },
   "ws": {
     "host": "127.0.0.1",
     "port": 8900,
-    "public_port": 8444
+    "public_port": 443
   },
   "audio": {
     "sample_rate": 16000,
     "frame_ms": 100,
-    "chunk_ms": 600,
+    "chunk_ms": 100,
     "gate_db": -45,
     "gate_adaptive": true,
     "gate_margin_db": 9,
-    "gate_floor_min_db": -50,
+    "gate_floor_min_db": -65,
     "gate_floor_max_db": -32,
     "gate_floor_window_frames": 30,
     "stop_frames": 3,
     "resume_frames": 2,
-    "queue_max": 40,
-    "source": "phone",
-    "mac_device": ""
+    "queue_max": 60
   },
   "asr": {
-    "model": "paraformer-zh-streaming",
-    "device": "mps",
-    "encoder_chunk_look_back": 4,
-    "decoder_chunk_look_back": 1,
-    "warmup_chunks": 3,
-    "skip_silence": false,
-    "allow_cpu_fallback": true
+    "provider": "aliyun",
+    "model": "fun-asr-realtime",
+    "cloud": {
+      "provider": "aliyun",
+      "model": "fun-asr-realtime",
+      "endpoint": "wss://dashscope.aliyuncs.com/api-ws/v1/inference",
+      "workspace_id": "",
+      "api_key_env": "DASHSCOPE_API_KEY",
+      "sample_rate": 16000,
+      "chunk_ms": 100,
+      "queue_max": 60,
+      "language_hints": [
+        "zh"
+      ],
+      "max_sentence_silence": 1200,
+      "heartbeat": true,
+      "connect_timeout_s": 8.0,
+      "retry_min_s": 0.5,
+      "retry_max_s": 8.0
+    }
   },
   "align": {
     "buf_max": 24,
@@ -53,21 +64,18 @@
     "rewind_min_buf": 6
   },
   "prompt": {
-    "lead_chars": 3,
-    "extrapolate_alpha": 0.8,
+    "max_lead_chars": 6,
+    "max_lead_ms": 620,
+    "anchor_fraction": 0.37,
+    "extrapolate_alpha": 0.45,
     "velocity_window_ms": 1500,
     "min_chars_per_sec": 1.0,
     "max_chars_per_sec": 12.0,
     "top_inset_px": 0
   },
-  "record": {
-    "dir": "recordings",
-    "timeslice_ms": 3000,
-    "video_bits_per_second": null,
-    "width": 1440,
-    "height": 1080,
-    "fps": 30,
-    "keep_parts": true,
-    "loudnorm": true
+  "session": {
+    "idle_stop_s": 30,
+    "max_session_s": 900,
+    "no_audio_s": 10
   }
 }

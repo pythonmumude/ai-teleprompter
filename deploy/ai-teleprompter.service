@@ -1,0 +1,20 @@
+[Unit]
+Description=AI Teleprompter (cloud ASR)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=teleprompter
+Group=teleprompter
+WorkingDirectory=/opt/ai-teleprompter
+EnvironmentFile=/opt/ai-teleprompter/.env
+ExecStart=/opt/ai-teleprompter/.venv/bin/python -u server/main.py --config config.json
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+StandardOutput=append:/var/log/ai-teleprompter.log
+StandardError=append:/var/log/ai-teleprompter.err.log
+
+[Install]
+WantedBy=multi-user.target

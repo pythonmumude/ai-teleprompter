@@ -1,54 +1,32 @@
-/**
- * 提词渲染：把「读到第几个字」变成一个连续、平稳移动的光标。
- *
- * 这里有三个必须讲清楚的设计决定：
- *
- * 1) 为什么要外推（extrapolation）
- *    ASR 每 600ms 才给一次结果。如果只在收到结果时把光标跳一下，
- *    视觉上是"一顿一顿"地蹦字。所以用最近 1.5 秒估计「字/秒」速度，
- *    在两个结果之间让光标连续前进；新结果到达时**只校正不跳回**。
- *
- * 2) 为什么有 lead（预读提前量），而且它不是"延迟补偿"
- *    实测（server/replay.py --truth）：光标中位落后说话人 2.5 字 ≈ 633ms。
- *    这是链路物理决定的，改不掉。但口播时人本来就是边读边想、眼睛要领先，
- *    所以把高亮**整体往前推 lead 个字**（默认 3 字 ≈ 760ms），
- *    正好抵消这 633ms，光标就和嘴基本同步了。
- *    它不是补偿，它是"让眼睛舒服地领先"。
- *
- * 3) 为什么滚动是按句跳、而不是逐字连续滚
- *    屏幕随着每个字连续移动，看久了会晕，而且换气时会抖。
- *    所以**滚动只在换句时移动**，句子内部的进度用一条白色扫光表达。
- *    这样画面是静的、进度是动的 —— 更稳、也更省性能。
- */
+/** 连续跟读。p 为原稿已对齐的位置，disp 是有限预读的显示位置。 */
 (function () {
-  const UNSUPPORTED = !(window.CSS && CSS.supports &&
-    (CSS.supports('-webkit-background-clip', 'text') ||
-     CSS.supports('background-clip', 'text')));
-
-  // 当前句的扫光下限，见 paintWipe 的注释
-  const WIPE_FLOOR = 0.12;
-
   class Prompter {
     constructor(cfg, els) {
       this.cfg = Object.assign({
-        leadChars: 3,
-        extrapolateAlpha: 0.8,
+        maxLeadChars: 6,
+        maxLeadMs: 620,
+        anchorFraction: 0.37,
+        extrapolateAlpha: 0.45,
         velocityWindowMs: 1500,
         minCharsPerSec: 1.0,
         maxCharsPerSec: 12.0,
         gateMarginDb: 9,
-        gateFloorMinDb: -50,
+        gateFloorMinDb: -65,
         gateFloorMaxDb: -32,
         stopFrames: 3,
         resumeFrames: 2,
       }, cfg || {});
-      this.els = els;                 // {band, lines}
+      this.els = els;
       this.clauses = [];
       this.lineHeight = 38;
-      this.pitch = 0;                 // 实测句间距（line-height + margin），定位用
+      this.scrollY = null;
+      this.layout = null;
       this.disp = 0;                  // 外推出来的连续位置（归一化字序号）
       this.p = 0;                     // 后端确认的位置
-      this.lead = this.cfg.leadChars;
+      this.lead = 0;
+      this.lag = 0.28;
+      this.predict = false;
+      this.awaitSpeech = false;
       this.velocity = 0;              // 字/秒
       this.hist = [];                 // [{t, p}] 估速用
       this.lastCursorAt = 0;
@@ -65,6 +43,13 @@
       this.frozenRemote = true;
       this.lastDbfs = -96;
       this.gateDb = -45;
+      // 弱声连续口播兜底：连续收到多条非最终、音频时间推进的可信匹配时，
+      // 允许更新已确认位置（不启预读），避免弱声被音量门控整段冻结。
+      this._liveCount = 0;
+      this._liveAudioMs = 0;
+      this._liveAt = 0;
+      this._liveFrozenUntil = 0;
+      this.pendingJump = false;
 
       this.running = false;
       this._raf = 0;
@@ -77,8 +62,13 @@
     loadScript(scriptText, clauses) {
       this.clauses = clauses || [];
       this.disp = this.p = 0;
-      this.hist = [];
-      this.velocity = 0;
+      this.resetSpeed();
+      this.awaitSpeech = false;
+      this._liveCount = 0;
+      this._liveAudioMs = 0;
+      this._liveAt = 0;
+      this._liveFrozenUntil = 0;
+      this.pendingJump = false;
       this.curIdx = -1;
       this.curEl = null;
 
@@ -98,61 +88,129 @@
       wrap.appendChild(frag);
       // 缓存句子元素：换句时要批量打「已读」标记，每次 querySelectorAll 太浪费
       this.clEls = Array.prototype.slice.call(wrap.querySelectorAll(".cl"));
-      if (UNSUPPORTED) wrap.classList.add("no-wipe");
       this.measure();
-      this.scrollTo(0, true);
+      this.render(true);
       return this.clauses.length;
     }
 
     measure() {
-      const cls = this.els.lines.querySelectorAll(".cl");
-      const first = cls[0];
+      this.layout = null;
+      const first = this.clEls[0];
       if (!first) return;
-      const lh = parseFloat(getComputedStyle(first).lineHeight);
-      if (lh > 0) this.lineHeight = lh;
-      // 行距要用**实测句间距**，不能用 line-height：
-      // 每句还带 margin-bottom，两者差 6px，用它定位会让当前句慢慢漂移。
-      if (cls.length > 1) {
-        const p = cls[1].offsetTop - cls[0].offsetTop;
-        if (p > 0) this.pitch = p;
-      }
-      if (!this.pitch) this.pitch = first.offsetHeight || lh;
+      this.lineHeight = parseFloat(getComputedStyle(first).lineHeight) || first.offsetHeight;
+      this.viewHeight = this.els.lines.parentElement.clientHeight || window.innerHeight;
     }
 
     // ---------------- 输入 ----------------
+
+    /** 判断冻结期间的消息是否属于「实时、可信、推进中」的新语音证据。 */
+    _isLiveEvidence(msg, p, prevP) {
+      if (msg.final || msg.low || msg.waiting) return false;
+      if (Number.isFinite(msg.conf) && msg.conf < 0.75) return false;
+      if (Number.isFinite(msg.lagMs) && (msg.lagMs < 0 || msg.lagMs > 1000)) return false;
+      if (p === prevP && !msg.rewound && !msg.reacquired) return false;
+      if (Number.isFinite(msg.audioEndMs) && msg.audioEndMs > 0
+          && this._liveAudioMs > 0 && msg.audioEndMs <= this._liveAudioMs) {
+        return false;
+      }
+      return true;
+    }
 
     /** 后端推来的权威位置。 */
     onCursor(msg) {
       const now = performance.now();
       const prevP = this.p;
-      let p = Number(msg.p) || 0;
-      const rewound = !!msg.rewound;
-
-      if (rewound || p < this.p) {
-        // 回读：这是唯一允许光标往前的场合，直接重置外推状态
-        this.disp = p;
-        this.velocity = 0;
-        this.hist = [{ t: now, p }];
+      const wasFrozen = this.frozen;
+      const p = Math.max(0, Math.min(this.normTotal(), Number(msg.p) || 0));
+      const jump = !!(msg.rewound || msg.reacquired || p < prevP || p - prevP > 14);
+      this.frozenRemote = !!msg.frozen;
+      if (!wasFrozen && this.frozen) {
+        this._liveCount = 0;
+        this._liveFrozenUntil = 0;
+      }
+      if (jump || this.frozenRemote) this.resetSpeed();
+      if (msg.final) {
+        this._liveCount = 0;
+        this._liveFrozenUntil = 0;
+      }
+      if (msg.manual) {
+        this._liveCount = 0;
+        this._liveFrozenUntil = 0;
+        this.pendingJump = false;
+      }
+      // 静音期间可以收下迟到的句尾，但不能仅因电平恢复就跨到下一句。
+      // 弱声连续口播时，连续取得可信且音频时间向前的非最终匹配后，允许更新已确认位置（不预读）。
+      if (this.frozen && !msg.manual) {
+        const live = this._isLiveEvidence(msg, p, prevP);
+        if (live) {
+          this._liveCount = (this._liveAt > 0 && now - this._liveAt <= 3000)
+            ? this._liveCount + 1 : 1;
+          this._liveAt = now;
+          if (Number.isFinite(msg.audioEndMs) && msg.audioEndMs > 0) {
+            this._liveAudioMs = msg.audioEndMs;
+          }
+          if (msg.rewound || p < this.disp) this.pendingJump = true;
+        } else if (msg.low) {
+          this._liveCount = 0;
+          this._liveFrozenUntil = 0;
+        }
         this.p = p;
+        if (live && this._liveCount >= 2) {
+          const snap = jump || this.pendingJump;
+          this.disp = p;
+          this.lead = 0;
+          this.awaitSpeech = false;
+          this.pendingJump = false;
+          this._liveFrozenUntil = now + 1200;
+          if (snap) this.render(true);
+          return;
+        }
+        this.awaitSpeech = true;
+        return;
+      }
+      this._liveCount = 0;
+      this._liveFrozenUntil = 0;
+      if (Number.isFinite(msg.audioEndMs) && msg.audioEndMs > 0) {
+        this._liveAudioMs = Math.max(this._liveAudioMs, msg.audioEndMs);
+      }
+      const effectiveJump = jump || (this.pendingJump && !msg.final && p < this.disp);
+      if (effectiveJump || p > prevP) this.awaitSpeech = false;
+      if (effectiveJump) {
+        this.pendingJump = false;
+        this.p = this.disp = p;
         this.render(true);
         return;
       }
-
+      // 静音、同一位置的修订、等待匹配都不刷新预测时钟。
+      if (msg.low) this.predict = false;
+      if (p <= prevP) return;
       this.p = p;
-      const dt = now - this.lastCursorAt;
-      if (this.lastCursorAt && dt > 30 && p > prevP) {
-        const v = (p - prevP) / (dt / 1000);
-        if (v > 0 && v < this.cfg.maxCharsPerSec * 4) {
-          // 估计速度：对新样本做一阶平滑，避免单块抖动带歪光标
-          this.velocity = this.cfg.extrapolateAlpha * this.velocity +
-                          (1 - this.cfg.extrapolateAlpha) * v;
-          this.stats.maxV = Math.max(this.stats.maxV, this.velocity);
-        }
-      }
+      if (this.frozen || msg.low) return;
+      if (now - this.lastCursorAt > this.cfg.velocityWindowMs) this.resetSpeed();
       this.lastCursorAt = now;
-      this.hist.push({ t: now, p });
-      if (this.hist.length > 24) this.hist.shift();
-      this.frozenRemote = !!msg.frozen;
+      this.hist.push({t: now, p, audio: msg.audioEndMs || 0});
+      while (this.hist.length > 1 && now - this.hist[0].t > this.cfg.velocityWindowMs)
+        this.hist.shift();
+      const first = this.hist[0];
+      const span = first.audio && msg.audioEndMs > first.audio
+        ? msg.audioEndMs - first.audio : now - first.t;
+      if (span >= 220) {
+        const sample = Math.min(this.cfg.maxCharsPerSec,
+          Math.max(this.cfg.minCharsPerSec, (p - first.p) * 1000 / span));
+        const a = this.velocity ? this.cfg.extrapolateAlpha : 0;
+        this.velocity = a * this.velocity + (1 - a) * sample;
+        this.stats.maxV = Math.max(this.stats.maxV, this.velocity);
+      }
+      if (Number.isFinite(msg.lagMs) && msg.lagMs >= 0 && msg.lagMs <= 1200 && !msg.final) {
+        this.lag = this.lag * 0.7 + Math.min(0.48, msg.lagMs / 1000) * 0.3;
+      }
+      this.predict = true;
+    }
+
+    resetSpeed() {
+      this.hist = [];
+      this.velocity = this.lead = this.lastCursorAt = 0;
+      this.predict = false;
     }
 
     /** 本地电平（worklet 每 100ms 一次）——停顿检测走这条路最快。 */
@@ -172,6 +230,12 @@
         this.silentRun++;
         this.speechRun = 0;
         if (this.speaking && this.silentRun >= this.cfg.stopFrames) this.speaking = false;
+      }
+      if (!this.speaking && !this.frozenLocal) {
+        this.resetSpeed();
+        this.awaitSpeech = true;
+        this._liveCount = 0;
+        this._liveFrozenUntil = 0;
       }
       this.frozenLocal = !this.speaking;
     }
@@ -198,42 +262,30 @@
       this._raf = 0;
     }
 
-    setLead(n) {
-      this.lead = Math.max(-10, Math.min(15, n | 0));
-      this.cfg.leadChars = this.lead;
-    }
-
     render(force) {
       const now = performance.now();
       let dt = (now - this._lastT) / 1000;
       this._lastT = now;
       if (!(dt > 0) || dt > 0.5) dt = 0.016;      // 掉帧/切后台后不要冲动
 
-      const normTotal = this.normTotal();
-      const lo = this.p;
-      const hi = Math.min(normTotal, this.p + Math.max(0, this.lead));
+      const liveFrozen = this.frozen && now <= this._liveFrozenUntil;
+      if (!force && ((this.frozen && !liveFrozen) || this.awaitSpeech) && this.curIdx >= 0) return;
+      const age = (now - this.lastCursorAt) / 1000;
+      this.lead = this.predict && !this.frozen
+        ? Math.min(this.cfg.maxLeadChars, this.velocity * Math.min(
+            this.cfg.maxLeadMs / 1000, this.lag + age)) : 0;
+      // 预读只影响显示，识别暂时落后时等它追上，避免画面反复回弹。
+      this.disp = Math.min(this.normTotal(),
+        liveFrozen ? this.p : Math.max(this.disp, this.p + this.lead));
 
-      if (this.frozen) {
-        // 人停了 → 光标停在原地（不动，也不回退）
-        this.velocity = 0;
-        this.disp = Math.max(lo, Math.min(this.disp, hi));
-      } else {
-        let v = this.velocity;
-        if (v < this.cfg.minCharsPerSec) v = this.cfg.minCharsPerSec;
-        if (v > this.cfg.maxCharsPerSec) v = this.cfg.maxCharsPerSec;
-        this.disp += v * dt;
-      }
-      // 下界是后端确认的位置，上界是"确认位置 + 预读量"
-      if (this.disp < lo) this.disp = lo;
-      if (this.disp > hi) this.disp = hi;
-
-      const { idx, frac } = this.locate(this.disp);
+      // disp 是已读字数。刚好读完句末时仍标黄本句，下一字才换色。
+      const idx = this.locate(Math.max(0, this.disp - 1));
+      if (idx < 0) return;
       if (idx !== this.curIdx || force) {
         this.stats.jumps += this.curIdx >= 0 ? 1 : 0;
         this.setCurrent(idx);
-        this.scrollTo(idx, true);
       }
-      this.paintWipe(idx, frac);
+      this.scrollTo(idx, !force, dt);
       this.stats.frames++;
     }
 
@@ -244,80 +296,79 @@
 
     locate(pos) {
       const cs = this.clauses;
-      if (!cs.length) return { idx: -1, frac: 0 };
-      if (pos <= cs[0].normStart) return { idx: 0, frac: 0 };
-      for (let i = 0; i < cs.length; i++) {
-        const c = cs[i];
-        if (pos < c.normEnd || i === cs.length - 1) {
-          const span = Math.max(1, c.normEnd - c.normStart);
-          return { idx: i, frac: Math.max(0, Math.min(1, (pos - c.normStart) / span)) };
-        }
+      if (!cs.length) return -1;
+      let lo = 0, hi = cs.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (pos < cs[mid].normEnd) hi = mid;
+        else lo = mid + 1;
       }
-      return { idx: cs.length - 1, frac: 1 };
+      return lo;
     }
 
     setCurrent(idx) {
+      const prev = this.curIdx;
       if (this.curEl) this.curEl.classList.remove("cur");
       this.curIdx = idx;
-      this.curEl = this.els.lines.querySelector('.cl[data-i="' + idx + '"]');
-      if (this.curEl) this.curEl.classList.add("cur");
-      this.markRead(idx);
+      this.curEl = this.clEls[idx];
+      this.curEl.classList.add("cur");
+      for (let i = Math.max(0, Math.min(prev, idx)); i <= Math.max(prev, idx); i++)
+        this.clEls[i].classList.toggle("done", i < idx);
+      this.layout = null;
     }
 
-    /**
-     * 全量对齐句子的三种状态（为什么全量：光标回读 rewound 时标记必须能收回）。
-     *
-     *   done = 序号 < 当前句        → 熄灭（读过了，不用再看）
-     *   next = 序号 == 当前句 + 1   → 黄色（下一段，眼睛的落点）
-     *
-     * 黄色给「下一段」而不是「已读」，是因为人读的时候眼睛要**提前**找位置：
-     * 识别确认天生滞后约 2.5 字，黄色若跟确认走就成了「读完才标黄」；
-     * 而 next 由外推位置（领先于确认）直接推出，是确定性预告，永远跑在声音前面。
-     * 先用 classList.contains 探一下，避免无谓地写 DOM。
-     */
-    markRead(idx) {
-      const els = this.clEls || [];
-      for (let i = 0; i < els.length; i++) {
-        const done = i < idx;
-        const next = i === idx + 1;
-        if (els[i].classList.contains("done") !== done) {
-          els[i].classList.toggle("done", done);
-        }
-        if (els[i].classList.contains("next") !== next) {
-          els[i].classList.toggle("next", next);
+    // 仅换句或字体、窗口变化时读取布局。Range 使用 UTF-16 偏移，
+    // 归一化位置忽略空白/符号。镜像时相邻两行的间距绝对值仍然相同。
+    measureClause(idx) {
+      const el = this.clEls[idx], c = this.clauses[idx];
+      const top = el.offsetTop;
+      const rows = [0];
+      const length = Math.max(1, c.normEnd - c.normStart);
+      if (el.offsetHeight > this.lineHeight * 1.5) {
+        const node = el.firstElementChild.firstChild;
+        const range = document.createRange();
+        let offset = 0, normalized = 0, lastY = null;
+        for (const ch of c.text) {
+          const count = (ch.normalize("NFKC").match(/[a-z0-9〇一-鿿]/gi) || []).length;
+          if (count) {
+            range.setStart(node, offset);
+            range.setEnd(node, offset + ch.length);
+            const y = range.getBoundingClientRect().top;
+            if (lastY !== null && Math.abs(y - lastY) > this.lineHeight / 2)
+              rows.push(normalized);
+            lastY = y;
+            normalized += count;
+          }
+          offset += ch.length;
         }
       }
+      rows.push(length);
+      return {idx, top, rows};
     }
 
-    paintWipe(idx, frac) {
-      if (!this.curEl || UNSUPPORTED) return;
-      const span = this.curEl.querySelector(".wipe");
-      if (!span) return;
-      // 保底 12%：句子刚开头时扫光为 0，整句会显示成"未读灰"，
-      // 那就看不出哪句是当前句了 —— 违背"当前分句纯白加粗"的规范。
-      // 所以始终让开头一小段是纯白。
-      const pct = Math.max(frac, WIPE_FLOOR) * 100;
-      span.style.setProperty("--wipe", pct.toFixed(1) + "%");
-    }
-
-    /**
-     * 滚动只在换句时动，而且**当前句固定在带内第 1 行**。
-     *
-     * 为什么锚第 1 行而不是中间某行：
-     *   锚中间行需要把内容往下推，带底那行就被切掉半个（看着像 bug）。
-     *   锚第 1 行则内容几乎不动，4 行全在带内。
-     *   而且当前句紧贴挖孔下沿 —— 离摄像头最近，眼神最"正"。
-     *   下方留灰字是即将要读的，正好当预告。
-     */
-    scrollTo(idx, animate) {
-      const el = this.els.lines.querySelector('.cl[data-i="' + idx + '"]');
-      if (!el) return;
-      const pitch = this.pitch || this.lineHeight;
-      const center = el.offsetTop + el.offsetHeight / 2;
-      const target = center - 0.5 * pitch;
-      this.els.lines.style.transition = animate
-        ? "transform .28s cubic-bezier(.22,.61,.36,1)" : "none";
-      this.els.lines.style.transform = "translate3d(0," + (-target).toFixed(1) + "px,0)";
+    scrollTo(idx, animate, dt = 0.016) {
+      if (!this.clEls[idx]) return;
+      if (!this.layout || this.layout.idx !== idx) this.layout = this.measureClause(idx);
+      const {top, rows} = this.layout;
+      const offset = this.disp - this.clauses[idx].normStart;
+      let line = 0;
+      while (line + 2 < rows.length && offset >= rows[line + 1]) line++;
+      const fraction = Math.min(1, Math.max(0,
+        (offset - rows[line]) / Math.max(1, rows[line + 1] - rows[line])));
+      const h = this.viewHeight, lh = this.lineHeight;
+      // 视窗允许时，在当前行下面留两整行。极大字号时优先让当前行可读。
+      const anchor = Math.min(h * this.cfg.anchorFraction, Math.max(lh, h - 3 * lh));
+      const travel = Math.min(lh, Math.max(0, h - lh));
+      const target = top + (line + 0.5) * lh + (fraction - 0.5) * travel - anchor;
+      if (animate && this.scrollY !== null) {
+        const gap = target - this.scrollY;
+        if (Math.abs(gap) < 0.05) return;
+        const rate = Math.abs(gap) > lh ? 24 : 13;
+        this.scrollY += Math.abs(gap) > h * 0.65 ? gap : gap * (1 - Math.exp(-rate * dt));
+      } else {
+        this.scrollY = target;
+      }
+      this.els.lines.style.transform = "translate3d(0," + (-this.scrollY).toFixed(2) + "px,0)";
     }
 
     // ---------------- 调试 ----------------
@@ -334,5 +385,4 @@
   }
 
   window.Prompter = Prompter;
-  window.PrompterUnsupported = UNSUPPORTED;
 })();

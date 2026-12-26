@@ -190,7 +190,9 @@ def test_rewind() -> None:
     rew = [t for t in trace if t.rewound]
     check(bool(rew), "应触发回读回退")
     if rew:
-        check(idx.clause_at(a.p) == 0, f"应退回到第一句，实际第 {idx.clause_at(a.p)} 句")
+        # p 指向下一个未读字。完整重读完第 1 句后，它恰好是第 2 句的起点。
+        check(all(t.clause == 0 and t.p == 8 for t in rew), "应落在实际重读的第 8 字之后")
+        check(a.p == len(seg(0)), f"应跟完整句重读，实际 p={a.p}")
 
 
 def test_cold_start_middle() -> None:
@@ -216,6 +218,99 @@ def test_jump_to_clause() -> None:
     check(True, "跳句后继续喂不报错")
 
 
+def test_mid_score_stall_tail() -> None:
+    """稿尾指针落后：0.5~0.75 的中置信分支也必须能触发宽搜重定位。
+
+    2026-12-25 线上卡死：指针停在最后 41 字的开头，读完后一直不动，回读才接上。
+    这里按线上位置、原文和 5 字一块的干净输入复现；修复前指针会一直停在 p=29。
+    """
+    print("中置信死区（稿尾）")
+    tail = (
+        "以前我们是先学习一个个知识点，再慢慢建立知识体系。"
+        "现在完全可以先建立知识框架，再带着问题去学习、去思考、去阅读原文。"
+        "它可以极大地缩短你从陌生到入门的过程。"
+    )
+    idx = ScriptIndex.build(tail)
+    p = idx.norm.index("先建立知识框架")
+    check(len(idx.norm) - p == 41, f"测试稿尾长度应为 41：{len(idx.norm) - p}")
+    a = Aligner(idx)
+    a.p = p
+    a._accepted = True
+    for chunk in chunks(idx.norm[p + 27:], 5):
+        a.feed(chunk)
+    a.feed("！")
+    check(a.p >= len(idx.norm) - 1,
+          f"落后 27 字的中置信区应重定位追上：{a.p}/{len(idx.norm)}")
+
+
+def test_replace_discards_stale_tail() -> None:
+    """修订事件（replace=True）必须清掉旧尾巴，而不是把修订前后拼在一起。"""
+    print("修订替换尾巴")
+    idx = ScriptIndex.build(SCRIPT)
+    p = idx.clause_start_norm(3)
+    a = Aligner(idx)
+    a.p = p
+    a._accepted = True
+    a.feed("完全不同的错误尾巴")
+    r = a.feed(idx.norm[p:p + 10], replace=True)
+    check(a.p == p + 10, f"替换后应从新尾巴对齐到 p+10：{a.p}（期望 {p + 10}）")
+    check(r.conf >= 0.99, f"替换后的干净尾巴应高置信：{r.conf}")
+
+    # 连续修订替换不能把失败计数清掉，否则一直修订、一直对不上时宽搜会被推迟
+    a2 = Aligner(idx)
+    a2.p = 46
+    a2._accepted = True
+    tail = idx.norm[95:]
+    for _ in range(3):
+        a2.feed(tail, replace=True)
+    check(a2.p >= len(idx.norm) - 1,
+          f"连续替换对不上时，第 3 次也应宽搜追上：{a2.p}/{len(idx.norm)}")
+
+
+def test_large_chunk_burst() -> None:
+    """ASR 一大坨回来（41 字/块，超过 buf_max=24）不能永久落后。"""
+    print("大块输入")
+    idx = ScriptIndex.build(SCRIPT)
+    a, _ = run(SCRIPT, chunks(idx.norm, 41))
+    check(a.p >= len(idx.norm) - 2, f"41 字大块输入应能追上：{a.p}/{len(idx.norm)}")
+    check(idx.clause_at(a.p) == len(idx.clauses) - 1,
+          f"应落到最后一句：{idx.clause_at(a.p)}")
+
+
+def test_replace_does_not_falsely_rewind() -> None:
+    """同句修订整句重送时，已读前缀不能被回扫误判成"用户回读上一句"。"""
+    print("修订后不误回退")
+    idx = ScriptIndex.build(SCRIPT)
+    p = 46
+    a = Aligner(idx)
+    a.p = p
+    a._accepted = True
+    # 模拟 ASR 同句修订：把截至 p 的整句文本重送（缓冲里全是已读前缀）
+    r = a.feed(SCRIPT[:idx.orig_of(p)], replace=True)
+    check(not r.rewound, "修订事件本身不应触发回退")
+    rewinds = 0
+    for chunk in chunks(idx.norm[p:], 3):
+        r = a.feed(chunk)
+        if r.rewound:
+            rewinds += 1
+    check(rewinds == 0, f"继续往下读时不应误回退：{rewinds} 次")
+    check(a.p >= len(idx.norm) - 2,
+          f"修订后应继续跟到末尾：{a.p}/{len(idx.norm)}")
+
+    # 旧前缀被消化后，真正的回读仍然要能回退（不能把 rewind 永久关掉）
+    seg0 = idx.norm[idx.clauses[0].start:idx.clauses[0].end]
+    hit = False
+    for _ in range(2):
+        for c in chunks(seg0, 4):
+            if a.feed(c).rewound:
+                hit = True
+                break
+        if hit:
+            break
+    check(hit and idx.clause_at(a.p) == 0,
+          f"旧前缀清掉后真回读应触发回退：hit={hit} p={a.p}")
+
+
 def test_progress_and_payload() -> None:
     print("进度与 payload")
     idx = ScriptIndex.build(SCRIPT)
@@ -235,6 +330,8 @@ def main() -> int:
                test_drop_and_add, test_punctuated_asr, test_number_reading,
                test_noise_holds, test_skip_clause, test_rewind,
                test_cold_start_middle, test_jump_to_clause,
+               test_mid_score_stall_tail, test_replace_discards_stale_tail,
+               test_large_chunk_burst, test_replace_does_not_falsely_rewind,
                test_progress_and_payload):
         fn()
     print()

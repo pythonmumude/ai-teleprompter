@@ -37,7 +37,7 @@ class AudioConfig:
     gate_db: float = -45.0
     gate_adaptive: bool = True
     gate_margin_db: float = 9.0
-    gate_floor_min_db: float = -50.0
+    gate_floor_min_db: float = -65.0
     gate_floor_max_db: float = -32.0
     gate_floor_window_frames: int = 30     # 3 秒
     stop_frames: int = 3                   # 连续几帧静音算"停了"
