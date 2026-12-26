@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """对齐器单测。
 
-不用 pytest —— 直接用 venv 里的 python 跑，省一个依赖：
-    ~/.venvs/funasr/bin/python tests/test_align.py
+不用 pytest —— 直接用 Python 跑，省一个依赖：
+    python3 -B tests/test_align.py
 
 覆盖的都是真实会遇到的脏数据：同音错字、漏字、多字、数字混读、
 跳读、回读、纯噪声。这些场景决定了提词器会不会"跳错句"。

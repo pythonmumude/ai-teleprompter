@@ -126,7 +126,7 @@ class Handler(BaseHTTPRequestHandler):
                 "chunkMs": a.get("chunk_ms", 100),
                 "gateDb": a.get("gate_db", -45),
                 "gateMarginDb": a.get("gate_margin_db", 9),
-                "gateFloorMinDb": a.get("gate_floor_min_db", -50),
+                "gateFloorMinDb": a.get("gate_floor_min_db", -65),
                 "gateFloorMaxDb": a.get("gate_floor_max_db", -32),
                 "stopFrames": a.get("stop_frames", 3),
                 "resumeFrames": a.get("resume_frames", 2),

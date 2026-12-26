@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """云端流式 ASR 适配器（阿里云百炼 Fun-ASR-Realtime）。
 
-对外接口（与旧本地版保持同一套调用方式）：
+对外接口：
     start() / stop() / reset()
     feed(chunk, speech=True, is_final=False, blocking=False)
     flush(tail=None, blocking=False)
@@ -9,8 +9,8 @@
     on_text(text, meta) 回调（在工作线程里调用）
 
 为什么不是把云端结果直接显示：
-    云端只返回识别文本（可能有错字）。对齐引擎拿它定位稿件，
-    屏幕上显示的永远是稿件原文 —— 和本地 FunASR 版完全一致。
+    云端只返回识别文本（可能有同音错字）。对齐引擎拿它定位稿件，
+    屏幕上显示的永远是稿件原文，识别错字绝不上屏。
 
 阿里云协议（Fun-ASR-Realtime WebSocket，DashScope）：
     1. 连接 wss://dashscope.aliyuncs.com/api-ws/v1/inference

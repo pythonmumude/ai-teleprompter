@@ -1,173 +1,298 @@
-# AI 实时跟读提词器（云端 ASR · 单页版）
+# AI 实时跟读提词器（纯云端流式 ASR · 单页版）
 
-手机横屏用的网页提词器：**粘贴口播稿 → 自动开始提词**，说话时云端实时识别，
-当前正在读的**整句标黄**，停顿就停、读到哪亮到哪。
+一款为**手机横屏 / 桌面口播拍摄**打造的 AI 实时跟读提词器：**粘贴口播稿 → 开口即跟读**。  
+说话时通过**云端实时流式语音识别（阿里云百炼 Fun-ASR-Realtime）**听你说到哪，当前正在读的**整句标黄**，停口就停、快读快跟、跳读回读立刻切位。
 
-- 识别引擎：**阿里云百炼 Fun-ASR-Realtime**（流式 WebSocket）
-- 屏幕只显示**稿件原文**；识别文本只用来定位，同音错字不会被显示出来
-- 只申请**麦克风**；不录像、不请求摄像头
-- 不用本地模型，2 核 2G 的轻量服务器就能跑
+- **纯云端实时转录**：直接调用阿里云百炼 `Fun-ASR-Realtime` 流式 WebSocket，**无需本地模型、无需 GPU**，任何普通电脑或 2 核 2G 轻量云服务器都能流畅运行
+- **原文隔离显示**：云端识别文本只用来做位置定位，**屏幕上永远只显示你的稿件原文**，同音错字绝不上屏
+- **极简专注录制**：只申请麦克风权限（不录像、不占摄像头），开始朗读后自动隐藏顶栏
+- **灵活部署**：支持直接部署在**本地电脑**，也支持部署在**云服务器**随时随地手机打开即拍
 
-## 页面功能（就这些）
+---
 
-- 粘贴稿件 → 自动开始提词（换稿：刷新页面后重新粘贴）
-- **字号**滑杆
-- **行间距**滑杆
-- **字号与行距互相独立**：行距是字号之外固定多少 px 空白（默认 22px），
-  调字号不会改行距，调行距也不会改字号
-- **上下镜像**、**左右镜像**（两个独立开关）
-- **对齐**：左对齐 / 居中
-- **重来**：回到第一句，重建云端识别任务
-- 开始朗读后顶部设置栏自动收起，**点屏幕**再出现，5 秒无操作后再次收起
-- 已读句变暗、未读句灰白、当前句整句黄色加粗，按实际换行连续滚动，阅读位置以可视区域上方约 37% 为目标
-- **自动暂停/省费用**：连续 30 秒没有读到新口播、单次到 15 分钟、页面切后台、
-  或页面断开 ≥1.5 秒 → 自动关麦克风 + 关阿里云会话；页面出现「继续」按钮，
-  点一下从当前位置接着读（不重置稿件与进度）
+## 1. 解决了哪些问题？
 
-## 快速开始（本机）
+在真实手机口播与提词器拍摄中，传统提词器和早期跟读方案有 6 个高频痛点，本项目逐一进行了针对性解决：
+
+| 痛点 | 传统方案 / 常见坑 | 本项目的解决效果 |
+|---|---|---|
+| **匀速滚动脱节** | 传统提词器按固定速度滚动，语速一快一慢、临场停顿或喝水就会跑偏，只能频繁手动暂停调速 | **语音驱动进度**：停口自动冻结，开口立即跟随，按实际语速平滑推进 |
+| **识别错字干扰视线** | 直接把 ASR 识别文字渲染到屏幕上，专业名词/同音错字会让主播越看越乱 | **识别与显示解耦**：识别流只用于锚定稿件坐标，屏幕 100% 保持原稿文字 |
+| **手机远距弱声导致「画面冻结」** | 手机架在三脚架或提词器分光镜后，正常说话电平仅约 `-56 dBFS`（环境底噪约 `-81 dBFS`），常规 `-50 dBFS` 静音门限会把 80% 以上的口播误判为静音，画面死锁不动 | **自适应弱声门控 + 连续证据兜底**：门限下探至 `-65 dBFS` 并动态贴合底噪，远距轻声口播稳定检出，绝不死锁 |
+| **弱声闪烁引发 2~3 秒定位滞后** | 门限边缘偶发抖动会反复误触发停顿切分、清空对齐缓冲，导致云端已识别出整句但画面滞后两三秒才跳 | **云端活跃清零静音计时 + 前向唯一短语追赶**：只要云端持续产出递增时间戳的有效识别文本就不误切停顿，长句一出口立刻追上 |
+| **读错回读 / 跨句跳读不立刻跳** | 念错重来或往回跳几句时，单调推进指针或云端同音错字会挡住回退，画面停在原处 | **全稿拼音唯一匹配 + 模糊回读投票**：支持带同音错字的跨全文立即回读，并保留冻结期回读方向不被吞掉 |
+| **挂机空跑持续扣费** | 云端 ASR 按音频时长计费，拍完忘关网页或长时间停顿会一直推静音流扣费 | **多维度自动停流省费**：30 秒无新口播 / 单次 15 分钟 / 切后台 / 断连 1.5 秒自动关麦并结束云端任务，点「继续」无缝续读 |
+
+---
+
+## 2. 核心解决方案与架构图
+
+整体采用**「浏览器轻量采音 + 服务端双轨对齐 + 云端流式识别」**三段式架构。  
+无论你把服务端部署在**本地电脑**还是**云服务器**，语音识别都直接走阿里云百炼云端接口，本地零算力负担。
+
+```mermaid
+flowchart LR
+    subgraph Client["📱 手机 / 电脑浏览器（单页 Web UI）"]
+        Mic["🎙️ 麦克风采集<br/>AudioWorklet 16kHz PCM<br/>100ms 分帧 + 电平检测"]
+        Motion["✨ 平滑跟读引擎 (prompt.js)<br/>语速估算 · 受控预读 · 弱声冻结兜底<br/>整句黄色高亮 · 37% 视口锚点"]
+    end
+
+    subgraph Server["🖥️ 提词器服务端（本地电脑 或 云服务器均可）"]
+        Gateway["🔒 HTTPS / WSS 接入层<br/>本机 localhost / Tailscale / Nginx 443"]
+        Session["⚙️ 会话与自适应门控 (session.py / audio.py)<br/>动态底噪门限 -65dB · 自动停流省费"]
+        Align["🧭 双轨对齐引擎 (align.py)<br/>字面 + 拼音模糊对齐<br/>前向唯一追赶 · 全稿同音回读"]
+        Adapter["🔌 云端 ASR 适配器 (cloud_asr.py)<br/>流式推流 · 增量/修订边界切分"]
+    end
+
+    subgraph Cloud["☁️ 阿里云百炼云端 ASR"]
+        ASR["Fun-ASR-Realtime<br/>流式 WebSocket 实时识别"]
+    end
+
+    Mic -- "WSS 二进制 16k PCM (100ms/帧)" --> Gateway
+    Gateway --> Session
+    Session -- "有效语音帧" --> Adapter
+    Adapter -- "WSS 音频流" --> ASR
+    ASR -- "实时 partial / final 识别文本" --> Adapter
+    Adapter -- "增量与修订快照 + 音频时间戳" --> Align
+    Align -- "cursor JSON (位置/置信度/回读状态)" --> Gateway
+    Gateway -- "WSS 下行游标" --> Motion
+    Mic -. "本地 100ms 电平 (快速停顿检测)" .-> Motion
+```
+
+---
+
+## 3. 如何保证每一次口播都能顺滑？
+
+提词器“顺不顺滑”取决于五个环节的协同配合，本项目在每个环节都做了工程兜底和自动化回归验证：
+
+### ① 自适应弱声门控（适配近讲与三脚架远距）
+- 实时统计过去 30 帧（3 秒）的环境底噪，以「底噪 + 9 dB 裕度」动态计算语音门限，地板下探至 **`-65 dBFS`**（上限 `-32 dBFS`）。
+- 实测在手机架设拍摄距离下：静默底噪约 `-81 dBFS`（稳稳冻结不乱滚），正常说话约 `-56 dBFS`（检出率稳定保持在 76%+）。
+- iOS 端显式开启系统 AGC（自动增益），桌面端关闭，避免 iPhone 原始麦电平过低收不到声。
+
+### ② 防误停顿与冻结态双保险
+- **后端防误切**：当人声刚好在门限边缘闪烁时，只要云端仍在持续返回带递增 `audio_ms` 的非最终有效识别文本，后端会自动清零静音计时（`_quiet_ms`），不会误触发 800ms 停顿切分而清空上下文。
+- **前端可信证据解冻**：即使前端电平门限短暂判停进入冻结，只要连续收到 **≥2 条**非最终、非低置信、滞后 ≤1000ms 且音频时间戳向前推进的有效游标，前端会关闭预读（`lead = 0`）并直接同步到已确认位置；迟到的 `final` 句尾、低置信碎片或真实停顿绝不会误解冻。
+
+### ③ 三层对齐策略：正常跟读 · 跳读追赶 · 同音快速回读
+- **正常跟读（窗口模糊对齐）**：将稿件与识别流同时归一化并转拼音，在当前位置附近窗口内综合字面与拼音相似度打分，天然免疫同音错字、漏字、多字、口癖和阿拉伯数字/汉字数字混读。
+- **跳读快速追赶**：句尾出现 **≥6 字**且在全稿唯一的片段并位于当前位置前方时，直接一步追上，告别 2~3 秒的慢慢爬行；连续失配时自动放宽搜索窗口。
+- **跨全文快速回读**：
+  - 优先尝试 **≥6 字全稿唯一拼音后缀**匹配，即使云端把回读的句子识别出同音错字，也能跨任意距离**立刻跳回**；
+  - 其余场景通过最新 10 字尾巴模糊打分 + 跨相邻分句累积投票确认回读，既防误跳又保证念错重来时迅速响应；
+  - 冻结期间收到的有效回读方向会被保留，恢复后直接回调位置，不会被单调递增逻辑吞掉。
+
+### ④ 语速自适应预读与视觉锚定
+- 按 1500ms 滑动窗口实时估算当前语速（`1.0 ~ 12.0 字/秒`），结合受控预读量（同时受 `max_lead_ms = 620ms` 与 `max_lead_chars = 6 字` 双重封顶），抵消网络与流式识别的天然延迟，让高亮刚好领跑视线半步、绝不乱飙。
+- 视口按实际换行连续滚动，阅读基线稳定锚定在屏幕上方 **37%**（贴近手机横屏前置镜头位置，减少眼神偏移）。
+
+### ⑤ 严格省费的自动暂停机制
+- 阿里云 `Fun-ASR-Realtime` 按音频时长计费（约 **1.188 元/小时**，以官方最新定价为准）。
+- 以下任意条件触发时，**前端立即关麦 + 后端向阿里云发送 `finish-task` 并断开连接**，绝不空跑扣费：
+  - 连续 **30 秒**未识别到新口播文字（纯标点/环境噪声不计）
+  - 单次连续朗读达到 **15 分钟**（点「继续」重新计时）
+  - 超过 **10 秒**未收到音频帧、页面切后台/锁屏、或断连超过 **1.5 秒**
+- 暂停后画面保留稿件与当前进度，点击「**继续**」即可从当前句接着读。
+
+---
+
+## 4. 安装与使用
+
+### 第零步：准备阿里云百炼凭证（两种部署方式共用）
+
+1. 登录 [阿里云百炼控制台](https://bailian.console.aliyun.com/)，开通 **Fun-ASR 实时语音识别（`fun-asr-realtime`）**。
+2. 获取 **API Key**（`DASHSCOPE_API_KEY`）和控制台「业务空间」里的 **Workspace ID**（`ALIYUN_ASR_WORKSPACE`）。
+3. 克隆本项目：
+
+```bash
+git clone https://github.com/pythonmumude/ai-teleprompter.git
+cd ai-teleprompter
+```
+
+4. 创建 Python 虚拟环境并安装依赖（仅 3 个轻量包，几秒装完）：
 
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
-
-# 方式一：环境变量
-export DASHSCOPE_API_KEY=sk-xxxx
-export ALIYUN_ASR_WORKSPACE=你的业务空间ID   # 用百炼新域名时必须
-./run.sh
-
-# 方式二：写项目根 .env（不进 git）
-cp deploy/.env.example .env    # 填 Key / Workspace
-./run.sh
 ```
 
-打开 <http://127.0.0.1:8899/>（本机 localhost 算安全上下文，可以用麦克风）。
-
-- `./run.sh --dry`：只起网页，不连云端 ASR（调界面用）
-- `./run.sh --script 稿子.txt`：预置并锁定稿件
-
-**环境变量**
-
-| 变量 | 作用 |
-|---|---|
-| `DASHSCOPE_API_KEY` | 阿里云百炼 API Key（必填） |
-| `ALIYUN_ASR_WORKSPACE` | 业务空间 ID。设置后自动用 `wss://<id>.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference` |
-| `ALIYUN_ASR_URL` | 直接覆盖 WebSocket endpoint（优先级最高） |
-
-> 阿里云文档的新接口地址是 `wss://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference`
-> （`dashscope.aliyuncs.com` 是旧地址，仍兼容但不推荐）。控制台「业务空间」里能看到 Workspace ID；
-> 也可以把控制台给你的 Base URL 填进 `ALIYUN_ASR_URL`（会按 `wss://域名/api-ws/v1/inference` 处理，需要自己写全）。
-
-## 本地联调（不需要真实 Key）
-
-仓库自带一个 mock 云端 ASR（`tools/mock_asr.py`）：收到音频就按稿子顺序模拟返回识别结果。
+5. 配置 `.env`（该文件已被 `.gitignore` 忽略，**切勿提交到仓库**）：
 
 ```bash
-# 终端 1
+cp deploy/.env.example .env
+chmod 600 .env
+```
+
+编辑 `.env`，填入你的凭证：
+
+```ini
+DASHSCOPE_API_KEY=sk-你的百炼APIKey
+ALIYUN_ASR_WORKSPACE=你的业务空间ID
+# 如需手动指定完整 WebSocket 地址，可取消下行注释（优先级最高）：
+# ALIYUN_ASR_URL=wss://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference
+```
+
+---
+
+### 方案一：部署在本地电脑（适合桌面口播 / 居家 Wi-Fi 拍摄）
+
+无需购买服务器，直接在你自己的 macOS / Linux / Windows 电脑上启动服务即可。
+
+#### 1. 启动服务
+
+```bash
+./run.sh
+# Windows 或不用 bash 可直接运行：
+# .venv/bin/python server/main.py
+```
+
+常用启动参数：
+- `./run.sh`：正常启动（HTTP `:8899` + WebSocket `:8900`，连阿里云实时识别）
+- `./run.sh --dry`：只起网页不连云端 ASR（纯调界面用）
+- `./run.sh --script 稿子.txt`：预置稿件并锁定（网页端不可覆盖）
+
+#### 2. 打开使用
+
+- **在电脑浏览器直接使用（最简单，零配置）**：  
+  直接访问 <http://127.0.0.1:8899/>（`127.0.0.1` / `localhost` 属于浏览器安全上下文，可直接调用麦克风）。
+
+- **用手机连接本地电脑使用（必须走 HTTPS）**：  
+  > iOS Safari 和 Android Chrome 强制要求安全上下文：直接访问 `http://192.168.x.x:8899` 时浏览器会直接禁用麦克风权限，必须通过 HTTPS 访问。
+
+  提供两种把本地电脑变成 HTTPS 的方法（任选其一）：
+
+  - **方法 A：Tailscale Serve（最省心，免装自签证书，支持异地访问）**  
+    电脑和手机都安装并登录同一个 [Tailscale](https://tailscale.com/) 账号，在电脑终端执行两条映射命令：
+    ```bash
+    tailscale serve --bg --set-path / http://127.0.0.1:8899
+    tailscale serve --bg --set-path /ws http://127.0.0.1:8900
+    ```
+    查看映射地址（`tailscale serve status`），手机浏览器直接打开 `https://<你的电脑名>.<tailnet>.ts.net/` 即可使用，全程有效 HTTPS 证书，无需手动装描述文件。
+
+  - **方法 B：局域网自签 HTTPS（Nginx / Caddy 反代）**  
+    用自带脚本为电脑局域网 IP 签发自签 CA 与证书：
+    ```bash
+    bash deploy/gen-certs.sh <电脑局域网IP> ./certs
+    ```
+    参考 `deploy/nginx-ai-teleprompter.conf` 用本地 Nginx 反代 443 端口到 `127.0.0.1:8899`（`/`）与 `127.0.0.1:8900`（`/ws`），然后手机安装并信任 `ca.crt` 即可访问 `https://<电脑局域网IP>/`。
+
+---
+
+### 方案二：部署在云服务器（适合随时随地手机打开即拍）
+
+2 核 2G 轻量云服务器即可轻松运行（实测常驻内存约 ~100 MiB，空闲 CPU 负载接近 0）。  
+仓库 `deploy/` 目录下已准备好全套生产配置（systemd 服务、Nginx 反代模板、自签证书脚本）。
+
+#### 1. 安装运行环境
+
+```bash
+# 服务器上以 root 执行
+useradd --system --home-dir /opt/ai-teleprompter --shell /usr/sbin/nologin teleprompter || true
+
+# 将项目上传/克隆到 /opt/ai-teleprompter
+cd /opt/ai-teleprompter
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+
+# 配置密钥（仅本机可读）
+cp deploy/.env.example .env
+# 编辑 .env 填入 DASHSCOPE_API_KEY 与 ALIYUN_ASR_WORKSPACE
+chown teleprompter:teleprompter .env && chmod 600 .env
+```
+
+#### 2. 配置 HTTPS（无域名自签证书 / 有域名二选一）
+
+- **无域名（直接用公网 IP + 自签 CA）**：
+  ```bash
+  bash /opt/ai-teleprompter/deploy/gen-certs.sh <服务器公网IP> /opt/ai-teleprompter/certs
+  ```
+  > 证书脚本会自动写入 `CA:TRUE` 与 `keyCertSign` 扩展，确保 iOS / Android 能够信任证书并正常建立 WSS 连接。
+
+- **有域名**：将 Nginx 配置里的 `server_name` 和证书路径替换为你自己的域名及 Let's Encrypt / 云厂商 SSL 证书即可，手机端无需安装 `ca.crt`。
+
+#### 3. 配置 Nginx 反代与 systemd 开机自启
+
+```bash
+# Nginx 反代配置（路径按你的系统调整，如 /etc/nginx/conf.d/ 或宝塔 /www/server/panel/vhost/nginx/）
+cp /opt/ai-teleprompter/deploy/nginx-ai-teleprompter.conf /etc/nginx/conf.d/ai-teleprompter.conf
+nginx -t && nginx -s reload
+
+# 启动并设置开机自启
+cp /opt/ai-teleprompter/deploy/ai-teleprompter.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now ai-teleprompter
+systemctl status ai-teleprompter
+```
+
+> 确保云安全组和防火墙已放行 **443/TCP**（不需要对外暴露 8899 和 8900）。
+
+#### 4. 手机首次使用（无域名自签证书时）
+
+1. 手机浏览器打开 `https://<服务器公网IP>/ca.crt`（首次提示不安全点「继续访问」），下载 CA 描述文件。
+2. **iOS**：`设置 → 已下载描述文件 → 安装`，再进入 `设置 → 通用 → 关于本机 → 证书信任设置`，开启对 `AI Teleprompter Local CA` 的完全信任。
+3. 打开 `https://<服务器公网IP>/`（可「添加到主屏幕」像 App 一样全屏打开），粘贴稿件并允许麦克风权限即可开始。
+
+---
+
+## 5. 页面功能与操作
+
+- **粘贴即开读**：在输入框粘贴口播稿自动进入提词并开启识别（换稿直接刷新页面重新粘贴）
+- **字号 / 行间距独立滑杆**：行间距是字号之外的固定 px 空白（默认 22px），调字号不会影响行距，调行距也不会影响字号
+- **上下镜像 / 左右镜像**：两个独立开关，适配各类提词器分光玻璃
+- **对齐方式**：左对齐 / 居中一键切换
+- **重来**：回到第一句开头，并重建云端识别任务
+- **沉浸无打扰**：开始朗读后顶部工具栏自动收起；**轻点屏幕**重新唤出，5 秒无操作再次收起
+- **视觉层次**：已读句变暗、未读句灰白、**当前句整句黄色加粗**
+
+---
+
+## 6. 项目目录结构
+
+```text
+ai-teleprompter/
+├── config.json                  # 门控、对齐、预读、自动停流等核心参数
+├── run.sh                       # 一键启动脚本
+├── requirements.txt             # 轻量依赖（websockets / numpy / pypinyin）
+├── server/
+│   ├── main.py                  # 服务入口（HTTP :8899 + WebSocket :8900）
+│   ├── session.py               # 会话状态机、音频门控、自动省费停流、游标广播
+│   ├── cloud_asr.py             # 阿里云 Fun-ASR-Realtime 流式 WebSocket 适配器
+│   ├── align.py                 # 字面+拼音双轨模糊对齐（前向追赶 / 同音回读）
+│   ├── audio.py                 # 16k PCM 缓冲与自适应弱声电平门控
+│   ├── web.py                   # 静态资源与 /api/* 接口
+│   └── protocol.py              # 前后端 WebSocket 消息协议
+├── web/
+│   ├── index.html               # 单页提词器 UI 与设置面板
+│   ├── prompt.js                # 连续平滑跟随、动态预读、弱声冻结兜底、整句高亮
+│   ├── capture.js               # 浏览器麦克风采集、AudioWorklet 驱动、WSS 自动重连
+│   └── pcm-worklet.js           # 实时重采样至 16kHz 并按 100ms 打包 PCM
+├── deploy/
+│   ├── .env.example             # 环境变量模板
+│   ├── gen-certs.sh             # 自签 CA + IP SAN 证书生成脚本
+│   ├── nginx-ai-teleprompter.conf # Nginx 443 HTTPS + /ws 反代配置
+│   └── ai-teleprompter.service  # systemd 后台守护配置
+├── tools/
+│   └── mock_asr.py              # 开发联调用 Mock 云端 ASR（无需真实 Key）
+└── tests/                       # 全套离线自动化回归测试（对齐/跟读/前端运动/协议/浏览器）
+```
+
+---
+
+## 7. 开发联调与自动化测试（不耗费云端额度）
+
+### 离线 Mock 联调（无需真实 API Key）
+
+```bash
+# 终端 1：启动模拟云端 ASR（按音频节奏顺序吐字）
 python3 tools/mock_asr.py --port 8765 --text "第一句话在这里，第二句话也在这里，第三句话测试一下。"
 
-# 终端 2
+# 终端 2：指向本地 mock 端口启动提词器
 DASHSCOPE_API_KEY=dummy ALIYUN_ASR_URL=ws://127.0.0.1:8765 python3 server/main.py
 ```
 
-浏览器打开 <http://127.0.0.1:8899/>，粘贴一段稿子，应看到三句依次变黄。
-（mock 不识别真实语音，只按收到的音频节奏推进。）
+打开 <http://127.0.0.1:8899/> 粘贴对应文本即可观察整句高亮与滚动。
 
-## 服务器部署（华为云 · 无域名自签 HTTPS）
-
-`deploy/` 下有现成文件：
-
-- `gen-certs.sh <服务器IP> <证书目录>`：生成自签 CA + 带 IP SAN 的服务器证书
-- `nginx-ai-teleprompter.conf`：443 端口 HTTPS + `/ws` 反代（放到 `/www/server/panel/vhost/nginx/ai-teleprompter.conf`）
-- `ai-teleprompter.service`：systemd 服务（`/opt/ai-teleprompter`）
-- `.env.example`：Key 模板
-
-> 证书说明：CA 证书必须带 `basicConstraints=critical,CA:TRUE` 和
-> `keyUsage=critical,keyCertSign,cRLSign`，否则手机不信任、WSS 校验也会失败。
-> 脚本检测到旧证书缺扩展会自动备份到 `certs/old-<时间戳>/` 再重签。
-> **重签后手机需要删除旧的描述文件，重新安装并信任新的 `ca.crt`。**
-
-部署步骤：
-
-```bash
-# 服务器上（root）
-useradd --system --home-dir /opt/ai-teleprompter --shell /usr/sbin/nologin teleprompter || true
-# 把项目同步到 /opt/ai-teleprompter
-python3 -m venv /opt/ai-teleprompter/.venv
-/opt/ai-teleprompter/.venv/bin/pip install -r /opt/ai-teleprompter/requirements.txt
-bash /opt/ai-teleprompter/deploy/gen-certs.sh <公网IP> /opt/ai-teleprompter/certs
-# 写 .env（DASHSCOPE_API_KEY / ALIYUN_ASR_WORKSPACE）
-cp /opt/ai-teleprompter/deploy/ai-teleprompter.service /etc/systemd/system/
-cp /opt/ai-teleprompter/deploy/nginx-ai-teleprompter.conf /www/server/panel/vhost/nginx/ai-teleprompter.conf
-nginx -t && nginx -s reload
-systemctl daemon-reload && systemctl enable --now ai-teleprompter
-```
-
-**手机使用（无域名）**：
-
-1. 手机浏览器打开 `http://<公网IP>/ca.crt` 之前的引导页：实际直接打开 `https://<公网IP>/ca.crt`
-   （第一次会提示证书不受信任，选择继续访问）→ 下载描述文件
-2. 设置 → 已下载描述文件 → 安装
-3. 设置 → 通用 → 关于本机 → 证书信任设置 → 打开对「AI Teleprompter Local CA」的完全信任
-4. 打开 `https://<公网IP>/` → 粘贴稿件 → 允许麦克风
-
-## 计费 / 自动停规则
-
-阿里云 Fun-ASR-Realtime 按**音频时长**计费（约 1.188 元/小时）。以前页面一开就一直推流，
-静音也算音频，所以会一直扣费。现在的规则在 `config.json` 的 `session` 里：
-
-| 配置 | 默认 | 含义 |
-|---|---|---|
-| `idle_stop_s` | 30 | 连续多久没有识别到新的口播文字就自动暂停（纯标点、环境噪声不算） |
-| `max_session_s` | 900 | 单次连续朗读最长 15 分钟；到点自动暂停（点「继续」重新计时） |
-| `no_audio_s` | 10 | 多久没收到音频帧（麦克风停了/页面死了）就自动暂停 |
-
-- 暂停时：前端停麦克风、关 WS；后端给阿里云发 `finish-task` 并关闭连接；
-  **暂停后收到的音频会被直接忽略，必须用户点「继续」（发 `resume`）才会重新建立云端会话**。
-- 切后台/锁屏也会立即暂停；页面断开连接后 1.5 秒后端也会关云端会话。
-- 没点开始、或暂停之后：不会建立阿里云连接，也不会产生音频费用。
-- 本地可把 `idle_stop_s` 调小做测试（如 2 秒）。
-
-## 架构
-
-```
-手机浏览器（https）              华为云服务器（2C2G）                阿里云百炼
- 麦克风 → AudioWorklet 16k ──wss──▶ server/main.py :8900 ──wss──▶ Fun-ASR-Realtime
- 整句黄色高亮 ◀──cursor JSON──── server/align.py 拼音模糊对齐 ◀──partial 文本──┘
- 单页 UI（字号/行距/镜像/对齐）  ◀── HTTP 8899（nginx 443 反代）
-```
-
-```
-server/
-  main.py       入口：HTTP + WebSocket + 会话
-  session.py    稿件/对齐/音频门控/广播
-  align.py      拼音模糊对齐（单调指针、跳读重定位、回读确认）
-  cloud_asr.py  阿里云 Fun-ASR-Realtime WebSocket 适配器（增量 / 修订替换）
-  audio.py      16k 缓冲 + 电平/静音门控
-  web.py        静态页 + /api/*
-  protocol.py   WS 消息格式
-web/
-  index.html    单页提词器
-  prompt.js     渲染/外推/整句高亮/滚动
-  capture.js    麦克风采集 + WS + 重连
-  pcm-worklet.js 重采样 16k + 100ms 打包
-deploy/         systemd / nginx / 自签证书脚本
-tools/mock_asr.py 本地 mock 云端 ASR（无 Key 联调用）
-tests/          test_align.py（对齐单测）、test_cloud_asr.py（适配器 mock 单测）
-```
-
-## 2026-12-26 更新记录（连续跟随 + 弱声与回读修复）
-
-- **连续平滑跟随**：仍用阿里云 Fun-ASR-Realtime，保持 100ms 音频帧、整句黄色高亮、原有控件和自动暂停计费规则。正常朗读时按实际换行和行内进度平滑上移，显著跳读或回读立即切到匹配末端。
-- **自适应弱声门控与冻结兜底**：
-  - 将自适应静音门限下限 `gate_floor_min_db` 从 `-50 dBFS` 调整为 `-65 dBFS`，适配手机在拍摄距离下约 `-56 dBFS` 的弱声口播，同时在 `-80 dBFS` 静默底噪下保持稳定冻结。
-  - 前端冻结态增加连续可信非最终匹配兜底（需连续 ≥2 条非低置信、音频时间戳向前的非最终结果，且关闭预测预读），同时保留冻结期间收到的有效回读方向，避免恢复后被单调 `Math.max` 吞掉。
-  - 后端在云端持续吐出带递增时间戳的非最终有效文本时清零 `_quiet_ms`，防止弱声闪烁误触发 800ms 停顿切分导致 2–3 秒定位迟到；并在修订后补充 ≥6 字全文唯一前向匹配兜底。
-- **快速回读（含同音容错与跨全文回退）**：
-  - `_anchor` 新增 6 字以上拼音唯一后缀匹配，容忍云端同音错字，支持跨全文距离立即回读，且不再被短精确后缀提前截断。
-  - 模糊回读支持最新 10 字尾巴评分、跨相邻分句累积投票，以及连续低置信时放开全稿前向搜索；同句修订若已精确切出新尾巴则不再锁死回读，同时保留缩短/旧句不误回退保护。
-- **节奏与预读**：`config.json` 中 `prompt.velocity_window_ms` 默认 `1500`，预读随语速变化，受 `max_lead_ms`（620ms）和 `max_lead_chars`（6 字）双重限制；阅读位置由 `anchor_fraction`（0.37）控制。
-
-## 本地验证
+### 运行全套回归测试
 
 ```bash
 python3 -B server/audio.py
@@ -176,12 +301,7 @@ python3 -B tests/test_cloud_asr.py
 python3 -B tests/test_session_lifecycle.py
 python3 -B -m unittest discover -s tests -p test_follow.py
 node --test tests/test_motion.cjs
-python3 -B tests/browser_follow.py  # 需本地 Chrome 和 Python Playwright
+python3 -B tests/browser_follow.py  # 需本机安装 Chrome 与 Python Playwright
 ```
 
-以上测试均不调用付费识别（当前已覆盖 51 项对齐断言、18 项跟读/修订/回读回归、9 项前端运动与弱声冻结测试、模拟云端协议、会话生命周期与无头 Chrome 横屏实测）。
-
-## 说明
-
-- 阿里云 Fun-ASR-Realtime 计费：官方页面价约 **1.188 元/小时**（北京，2026-12 查询）。
-- 旧版本的本地 FunASR 模式、录像、摄像头、电脑麦克风、提词带拖拽已全部移除。
+全部测试均在离线环境运行，不调用付费接口。
