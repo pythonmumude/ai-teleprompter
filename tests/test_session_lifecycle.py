@@ -21,6 +21,7 @@ class FakeAsr:
     def __init__(self) -> None:
         self.started = False
         self.stop_count = 0
+        self.reset_count = 0
         self.fed: list[int] = []
         self._stats = AsrStats(device="fake")
 
@@ -32,7 +33,7 @@ class FakeAsr:
         self.stop_count += 1
 
     def reset(self) -> None:
-        pass
+        self.reset_count += 1
 
     def feed(self, chunk, speech: bool = True, is_final: bool = False,
              blocking: bool = False) -> bool:
@@ -115,6 +116,18 @@ async def main() -> None:
     sess.resume_reading()
     r = sess.reset_position(1)
     assert r and sess.active and fake.started
+    assert r.get("manual") is True, "重来游标要带 manual，前端才能立即响应"
+    # 手动滑动后从新位置读：对齐指针跳到指定字，并带上 manual 游标
+    pos = sess.index.norm.index("第2句话")
+    before_reset = fake.reset_count
+    s = sess.seek_position(pos)
+    assert s and s["p"] == pos and s.get("manual") is True
+    assert sess.snap.p == pos and sess.aligner.p == pos
+    assert sess.active and fake.started and fake.reset_count == before_reset + 1
+    # 重来同样重建云端识别（reset 计数已在 seek 后加一）
+    before_reset = fake.reset_count
+    assert sess.reset_position(0)["p"] == 0
+    assert fake.reset_count == before_reset + 1
     sess.stop()
     print("test_session_lifecycle: OK")
 

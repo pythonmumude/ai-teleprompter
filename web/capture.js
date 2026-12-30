@@ -190,6 +190,10 @@
       return this.send({ t: "reset", clause: clause || 0 });
     }
 
+    seek(p) {
+      return this.send({ t: "seek", p: p || 0 });
+    }
+
     endUtterance() {
       return this.send({ t: "end" });
     }

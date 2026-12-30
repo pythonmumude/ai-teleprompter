@@ -363,6 +363,12 @@ class Aligner:
             end = pos + len(phrase)
             if end > self.p and pos >= self.p - 4 and end - self.p <= self.cfg.reacquire_look:
                 if pos > self.p + 3:
+                    # 远处的相似句：如果当前附近也有很高相似度的文字，这只是
+                    # ASR 把当前句听成了后文的近义写法，不能一步跳过去。
+                    if (pos > self.p + self.cfg.look
+                            and self._local_similarity(
+                                phrase, self.index.syl[pos:end]) >= self.cfg.mid):
+                        return None
                     return self._relocate(end, 1.0, phrase)
                 self._consume(len(self._buf))
                 return self._commit(end, conf=1.0, asr_text=phrase)
@@ -387,6 +393,11 @@ class Aligner:
         """手动跳到某一句（前端「重置位置」用）。"""
         clause = max(0, min(clause, len(self.index.clauses) - 1))
         self.reset(self.index.clause_start_norm(clause))
+        return self._payload(conf=1.0, advanced=0)
+
+    def jump_to_position(self, p: int) -> AlignResult:
+        """手动跳到归一化字序号（手指拖动后从新位置开始读）。"""
+        self.reset(max(0, min(int(p), len(self.index.norm))))
         return self._payload(conf=1.0, advanced=0)
 
     @property
@@ -551,6 +562,14 @@ class Aligner:
                     # 短精确后缀不足以直接回读，先继续尝试更长的拼音唯一匹配或模糊回读。
                     break
             if pos > self.p + 3 or end < self.p:
+                if end < self.p:
+                    return self._relocate(end, 1, text)
+                # 向前远跳之前先看当前附近：只要当前句与识别到的短语也高度相似，
+                # 就优先留在当前位置等后文把句子读完整，避免跳到后文的相似句。
+                if (pos > self.p + self.cfg.look
+                        and self._local_similarity(phrase, self.index.syl[pos:end])
+                        >= self.cfg.mid):
+                    return None
                 return self._relocate(end, 1, text)
             self._consume(len(self._buf))
             return self._commit(end, conf=1, asr_text=text)
@@ -576,10 +595,33 @@ class Aligner:
                         return None
                     return self._relocate(end, 1, text)
                 if pos > self.p + 3:
+                    if (pos > self.p + self.cfg.look
+                            and self._local_similarity(script_syl[pos:end], sub)
+                            >= self.cfg.mid):
+                        return None
                     return self._relocate(end, 1, text)
                 self._consume(len(self._buf))
                 return self._commit(end, conf=1, asr_text=text)
         return None
+
+    def _local_similarity(self, phrase: str, phrase_syl: list[str]) -> float:
+        """短语与当前位置附近文字的 LCS 相似度，用于区分「跳读」和「听成后文」。
+
+        当前句与后文有相似词时，流式中间结果可能先命中后文那个更完整/唯一的
+        短语。只看全稿唯一性会误跳；只要当前窗口也有较高相似度，就宁可等
+        下一块识别把句子补全。
+        """
+        if not phrase:
+            return 0.0
+        lo = max(0, self.p - self.cfg.pad)
+        # 只看正常前向窗口（与 _scan 的窗口一致），不要把远处候选本身算进来。
+        hi = min(len(self.index.norm), self.p + self.cfg.look)
+        saved_b, saved_s = self._buf, self._buf_syl
+        self._buf, self._buf_syl = list(phrase), list(phrase_syl)
+        try:
+            return self._scan(lo, hi, cold_start=False).score
+        finally:
+            self._buf, self._buf_syl = saved_b, saved_s
 
     def _consume(self, n: int) -> None:
         """吃掉缓冲区前 n 个字。ASR 的增量是不重叠的，接受后即可丢弃；
@@ -611,7 +653,15 @@ class Aligner:
                               min(len(self.index.norm), self.p + cfg.reacquire_look))
             if wide.score >= cfg.reacquire_score and wide.last_j >= 0:
                 new_p = wide.s + wide.last_j + 1
-                if new_p > self.p:
+                # 宽搜的远处候选同样要通过「附近是否已有相似文字」这一关，
+                # 否则一段相似的句子就会把画面突然拉到后文。
+                far_phrase = self.index.norm[wide.s:min(
+                    len(self.index.norm), wide.s + len(self._buf))]
+                far_syl = self.index.syl[wide.s:wide.s + len(far_phrase)]
+                confusable = (
+                    new_p > self.p + cfg.look
+                    and self._local_similarity(far_phrase, far_syl) >= cfg.mid)
+                if new_p > self.p and not confusable:
                     # 短缓冲的宽搜更容易误命中，保持原来的 40 字上限；
                     # 缓冲够长且高置信时允许直接跨过整段滞后（大块输入/稿尾）。
                     step = (cfg.reacquire_look if len(self._buf) >= cfg.accept_min_buf
@@ -656,7 +706,7 @@ class Aligner:
             return True
         return bool(a_syl) and a_syl == b_syl
 
-    def _scan(self, s_lo: int, s_hi: int) -> _Hit:
+    def _scan(self, s_lo: int, s_hi: int, cold_start: bool = True) -> _Hit:
         """在 [s_lo, s_hi) 里逐位置算 LCS，取最像缓冲区的那一个。
 
         冷启动（还没成功对齐过一次）时允许全稿搜索 ——
@@ -664,7 +714,7 @@ class Aligner:
         """
         idx = self.index
         n = len(self._buf)
-        if not self._accepted and self.p == 0:
+        if cold_start and not self._accepted and self.p == 0:
             s_lo, s_hi = 0, len(idx.norm)
         best = _Hit(0.0, s_lo, -1)
         for s in range(max(0, s_lo), min(s_hi, len(idx.norm))):

@@ -181,3 +181,89 @@ test('低置信、旧时间戳、滞后过大或旧句尾不能单独解冻；�
   p.render(false);
   assert.equal(p.disp, stopped + 20);
 });
+
+// ---- 阅读位置（居中/顶部）与手动拖动查看 ----
+function mockPrompter({mode = "center", h = 390, lh = 52} = {}) {
+  now = 1000;
+  global.getComputedStyle = () => ({paddingTop: "14px"});
+  const lines = {
+    style: {},
+    parentElement: {clientHeight: h},
+  };
+  const p = new window.Prompter({anchorMode: mode}, {lines});
+  p.clauses = [
+    {normStart: 0, normEnd: 10, text: "第一句话在这里"},
+    {normStart: 10, normEnd: 20, text: "第二句话在这里"},
+    {normStart: 20, normEnd: 30, text: "第三句话在这里"},
+  ];
+  p.clEls = p.clauses.map((_, i) => ({
+    offsetTop: 14 + i * lh,
+    offsetHeight: lh,
+    classList: {add() {}, remove() {}, toggle() {}},
+    dataset: {i: String(i)},
+  }));
+  p.lineHeight = lh;
+  p.viewHeight = h;
+  p.curIdx = 0;
+  p.scrollY = null;
+  p.layout = null;
+  p.setCurrent = (i) => { p.curIdx = i; };
+  p.render = () => {};
+  return p;
+}
+
+test('阅读位置可切换：原来居中阅读的锚点不变，顶部模式把首行贴到顶部', () => {
+  const p = mockPrompter({mode: "center"});
+  p.disp = 0;
+  p.scrollTo(0, false);
+  const center = p.scrollY;
+  assert.ok(center < 0, "居中模式首行会向下让出上方空间: " + center);
+  assert.ok(Math.abs(14 - center - 390 * 0.37) < 0.01);
+  p.setAnchorMode("top");
+  assert.equal(p.scrollY, 0, "顶部模式首行贴着屏幕上方");
+  p.scrollTo(1, false);
+  // 换到下一句时当前行仍钉在顶部；不是把整个文案块垂直居中
+  p.disp = 10;
+  p.scrollTo(1, false);
+  assert.equal(p.scrollY, 52);
+  p.setAnchorMode("center");
+  assert.ok(p.scrollY < 0, "切回居中模式恢复原来的阅读锚点");
+});
+
+test('上下拖动查看文案，松手后落到手指停下的那一行并恢复自动跟随', () => {
+  const p = mockPrompter({mode: "top"});
+  p.beginManual();
+  assert.equal(p.manualHold, true);
+  p.manualScrollTo(52);
+  assert.equal(p.scrollY, 52);
+  assert.equal(p.positionAtAnchor(), 10, "应落在第二句开头");
+  p.manualScrollTo(9999);
+  assert.equal(p.positionAtAnchor(), 20, "拖到底停到最后一句");
+  p.manualScrollTo(-999);
+  assert.equal(p.positionAtAnchor(), 0, "拖到顶停在第一句");
+  // 居中模式同样可用；拖动时暂停自动滚动，seekTo 后恢复
+  p.setAnchorMode("center");
+  p.manualScrollBy(60);
+  assert.ok(p.scrollY !== null);
+  p.seekTo(10);
+  assert.equal(p.p, 10);
+  assert.equal(p.disp, 11, "停在句首时也把新选中的句子标为当前句");
+  assert.equal(p.manualHold, false);
+  assert.equal(p.awaitSpeech, false);
+  assert.ok(p._seekPendingUntil > now, "等待后端 manual 游标确认");
+});
+
+test('手动 seek 期间忽略在途的旧位置游标', () => {
+  const p = mockPrompter({mode: "center"});
+  p.p = 10;
+  p.disp = 10;
+  p.frozenLocal = false;
+  p.frozenRemote = false;
+  p.awaitSpeech = false;
+  p._seekPendingUntil = now + 1500;
+  p.onCursor({p: 25, frozen: false, conf: 1});
+  assert.equal(p.p, 10, "旧游标不能把刚拖到的新位置拉回去");
+  p._seekPendingUntil = 0;
+  p.onCursor({p: 25, frozen: false, conf: 1});
+  assert.equal(p.p, 25);
+});

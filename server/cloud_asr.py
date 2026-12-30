@@ -171,6 +171,10 @@ class CloudAsr:
         self._stats = AsrStats(device=f"cloud:{cfg.provider}")
         self._delta_state: dict = {"sid": None, "prev": "", "replace": False,
                                    "tainted": False}
+        # 手动重来/滑动会重建任务。旧连接上在途的结果必须丢弃，避免把刚
+        # 跳到的位置又拉回旧句子；新任务 task-started 后才重新接收。
+        self._drop_results = False
+        self._epoch = 0
         self._api_key = cfg.api_key or os.environ.get(cfg.api_key_env, "")
         self._workspace = (cfg.workspace_id
                            or os.environ.get("ALIYUN_ASR_WORKSPACE", "")).strip()
@@ -214,6 +218,8 @@ class CloudAsr:
 
     def reset(self) -> None:
         """新的一场：清掉当前排队的音频并重建云端识别任务。"""
+        self._drop_results = True
+        self._epoch += 1
         self._delta_state = {"sid": None, "prev": "", "replace": False,
                              "tainted": False}
         loop = self._loop
@@ -415,6 +421,7 @@ class CloudAsr:
             open_timeout=self.cfg.connect_timeout_s,
             max_size=8 * 1024 * 1024,
         ) as ws:
+            self._drop_results = True
             self._delta_state = {"sid": None, "prev": "", "replace": False,
                                  "tainted": False}
             await ws.send(json.dumps(self._run_task(task_id), ensure_ascii=False))
@@ -435,6 +442,7 @@ class CloudAsr:
                         header = msg.get("header") or {}
                         event = header.get("event") or ""
                         if event == "task-started":
+                            self._drop_results = False
                             started.set()
                         elif event == "result-generated":
                             self._handle_result(msg, sent_audio_ms)
@@ -511,6 +519,9 @@ class CloudAsr:
                     pass
 
     def _handle_result(self, msg: dict, sent_ms: int = 0) -> None:
+        if self._drop_results:
+            return
+        epoch = self._epoch
         out = (msg.get("payload") or {}).get("output") or {}
         s = out.get("sentence") or {}
         if s.get("heartbeat"):
@@ -532,6 +543,8 @@ class CloudAsr:
         state["end_ms"] = max(frontier, end)
         delta = sentence_delta(self._delta_state, sid, text, final)
         if not delta:
+            return
+        if self._drop_results or epoch != self._epoch:
             return
         replace = bool(self._delta_state.get("replace"))
         tainted = bool(self._delta_state.get("tainted"))

@@ -142,6 +142,10 @@ async def main() -> int:
                     m = sess.reset_position(int(payload.get("clause", 0) or 0))
                     if m:
                         sess.broadcast(m)
+                elif kind == P.UP_SEEK:
+                    m = sess.seek_position(int(payload.get("p", 0) or 0))
+                    if m:
+                        sess.broadcast(m)
                 elif kind == P.UP_RESUME:
                     sess.resume_reading()
                 elif kind == P.UP_END:

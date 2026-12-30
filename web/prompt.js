@@ -6,6 +6,8 @@
         maxLeadChars: 6,
         maxLeadMs: 620,
         anchorFraction: 0.37,
+        anchorMode: "center",        // center=原来的居中阅读；top=贴着顶部阅读
+        topInsetPx: 0,
         extrapolateAlpha: 0.45,
         velocityWindowMs: 1500,
         minCharsPerSec: 1.0,
@@ -50,6 +52,8 @@
       this._liveAt = 0;
       this._liveFrozenUntil = 0;
       this.pendingJump = false;
+      this.manualHold = false;      // 手指正在拖动/查看文案时不自动滚动
+      this._seekPendingUntil = 0;   // 手动跳转后等后端确认，期间丢弃旧游标
 
       this.running = false;
       this._raf = 0;
@@ -69,6 +73,8 @@
       this._liveAt = 0;
       this._liveFrozenUntil = 0;
       this.pendingJump = false;
+      this.manualHold = false;
+      this._seekPendingUntil = 0;
       this.curIdx = -1;
       this.curEl = null;
 
@@ -119,6 +125,9 @@
     /** 后端推来的权威位置。 */
     onCursor(msg) {
       const now = performance.now();
+      // 手动拖动/重来后，后端会回一条 manual 游标；在此之前不要被在途的旧位置拉回去。
+      if (!msg.manual && now < this._seekPendingUntil) return;
+      if (msg.manual) this._seekPendingUntil = 0;
       const prevP = this.p;
       const wasFrozen = this.frozen;
       const p = Math.max(0, Math.min(this.normTotal(), Number(msg.p) || 0));
@@ -285,7 +294,7 @@
         this.stats.jumps += this.curIdx >= 0 ? 1 : 0;
         this.setCurrent(idx);
       }
-      this.scrollTo(idx, !force, dt);
+      if (!this.manualHold) this.scrollTo(idx, !force, dt);
       this.stats.frames++;
     }
 
@@ -356,8 +365,7 @@
       const fraction = Math.min(1, Math.max(0,
         (offset - rows[line]) / Math.max(1, rows[line + 1] - rows[line])));
       const h = this.viewHeight, lh = this.lineHeight;
-      // 视窗允许时，在当前行下面留两整行。极大字号时优先让当前行可读。
-      const anchor = Math.min(h * this.cfg.anchorFraction, Math.max(lh, h - 3 * lh));
+      const anchor = this.anchorY();
       const travel = Math.min(lh, Math.max(0, h - lh));
       const target = top + (line + 0.5) * lh + (fraction - 0.5) * travel - anchor;
       if (animate && this.scrollY !== null) {
@@ -368,7 +376,105 @@
       } else {
         this.scrollY = target;
       }
+      this._paintScroll();
+    }
+
+    // ---------------- 阅读锚点（居中 / 顶部） ----------------
+
+    setAnchorMode(mode) {
+      this.cfg.anchorMode = mode === "top" ? "top" : "center";
+      if (this.curIdx >= 0) this.scrollTo(this.curIdx, false);
+    }
+
+    /** 当前阅读行贴着视口的哪个 y 坐标（px）。 */
+    anchorY() {
+      const h = this.viewHeight || (this.els.lines && this.els.lines.parentElement
+        && this.els.lines.parentElement.clientHeight) || window.innerHeight;
+      const lh = this.lineHeight;
+      if (this.cfg.anchorMode === "top") {
+        // 增强阅读方式：文案从屏幕上方开始排。首行自然落在顶部（保留 #lines 的
+        // padding-top 与可选 top_inset），随后当前行始终贴着这个位置往下换行。
+        const lines = this.els.lines;
+        const padTop = lines ? (parseFloat(getComputedStyle(lines).paddingTop) || 0) : 0;
+        return Math.min(h * 0.25, Math.max(0,
+          padTop + (Number(this.cfg.topInsetPx) || 0)));
+      }
+      // 原行为：视窗允许时，在当前行下面留两整行；极大字号时优先让当前行可读。
+      return Math.min(h * this.cfg.anchorFraction, Math.max(lh, h - 3 * lh));
+    }
+
+    _paintScroll() {
       this.els.lines.style.transform = "translate3d(0," + (-this.scrollY).toFixed(2) + "px,0)";
+    }
+
+    // ---------------- 手指查看（手动滚动 / 从新位置开始读） ----------------
+
+    /** 当前阅读锚点对应的归一化字序号；拖动停下后据此从新位置开始读。 */
+    positionAtAnchor() {
+      if (!this.clEls.length) return 0;
+      const anchor = this.anchorY();
+      const contentY = (this.scrollY === null ? 0 : this.scrollY) + anchor;
+      for (let i = 0; i < this.clEls.length; i++) {
+        const el = this.clEls[i];
+        const top = el.offsetTop, height = el.offsetHeight;
+        if (contentY < top) return this.clauses[i].normStart;
+        if (contentY < top + height) {
+          if (!this.layout || this.layout.idx !== i) this.layout = this.measureClause(i);
+          const rows = this.layout.rows;
+          const line = Math.max(0, Math.min(rows.length - 2,
+            Math.floor((contentY - top) / this.lineHeight)));
+          return this.clauses[i].normStart + (rows[line] || 0);
+        }
+      }
+      return this.normTotal();
+    }
+
+    /** 把可见区域限制在稿件的开头/结尾之间。 */
+    clampScroll(y) {
+      if (!this.clEls.length) return y;
+      const first = this.clEls[0];
+      const last = this.clEls[this.clEls.length - 1];
+      const anchor = this.anchorY();
+      const min = first.offsetTop - anchor;
+      const max = Math.max(min,
+        last.offsetTop + last.offsetHeight - this.lineHeight - anchor);
+      return Math.max(min, Math.min(max, y));
+    }
+
+    beginManual() {
+      this.manualHold = true;
+      this.layout = null;
+    }
+
+    manualScrollTo(y) {
+      this.beginManual();
+      this.scrollY = this.clampScroll(y);
+      this._paintScroll();
+    }
+
+    manualScrollBy(dy) {
+      if (this.scrollY === null) this.scrollY = 0;
+      this.manualScrollTo(this.scrollY + dy);
+    }
+
+    /** 手动选择新位置（拖动结束/重来），立即定位并恢复自动跟随。 */
+    seekTo(pos) {
+      const total = this.normTotal();
+      const target = Math.max(0, Math.min(total, Number(pos) || 0));
+      this.p = target;
+      // 显示位置向前半步：停在句首边界时也把用户选中的那一句（而不是上一句）
+      // 标成当前句；后端仍从 target 这个字开始对齐。
+      this.disp = Math.min(total, target + 1);
+      this.manualHold = false;
+      this.layout = null;
+      this.resetSpeed();
+      this.awaitSpeech = false;
+      this._liveCount = 0;
+      this._liveAt = 0;
+      this._liveFrozenUntil = 0;
+      this.pendingJump = false;
+      this._seekPendingUntil = performance.now() + 1500;
+      this.render(true);
     }
 
     // ---------------- 调试 ----------------
@@ -380,6 +486,7 @@
         lead: this.lead, frozen: this.frozen, speaking: this.speaking,
         dbfs: this.lastDbfs, gateDb: Math.round(this.gateDb * 10) / 10,
         jumps: this.stats.jumps, frames: this.stats.frames,
+        anchorMode: this.cfg.anchorMode, manualHold: this.manualHold,
       };
     }
   }

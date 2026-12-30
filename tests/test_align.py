@@ -311,6 +311,34 @@ def test_replace_does_not_falsely_rewind() -> None:
           f"旧前缀清掉后真回读应触发回退：hit={hit} p={a.p}")
 
 
+def test_similar_phrase_does_not_jump_to_later_copy() -> None:
+    """同形近义句：当前句只差一两个词，不能让流式中间结果跳到后文的相似句。
+
+    2026-12-30 用户实读反馈：稿子里前后两处有相似的几个词，读到前一处时
+    画面冷不丁跳到后文。这里按云端逐字中间结果复现：当前句写「看一看」，
+    识别中间结果先到「看一下……」，后文恰好有一句「看一下……」。
+    """
+    print("相似短语不跳后文")
+    filler = "这是一段用来拉开距离的普通说明文字，我们继续往前讲一些别的内容。"
+    script = (
+        "我们先来看一看这个提词器的功能。" + filler * 12
+        + "现在我们来介绍另外一个东西。"
+        + "我们先来看一下这个提词器的效果。" + filler * 12
+        + "最后结束。"
+    )
+    idx = ScriptIndex.build(script)
+    a = Aligner(idx)
+    asr = "我们先来看一下这个提词器的功能"
+    far = idx.norm.index("我们先来看1下这个提词器的效果")
+    for i in range(1, len(asr) + 1):
+        a.feed_partial(asr[:i], ("task", 1), 0)
+        check(a.p < far, f"读到「{asr[:i]}」时不应跳到后文相似句：p={a.p}")
+    check(idx.clause_at(a.p) <= 2,
+          f"应停在开头附近，实际 clause={idx.clause_at(a.p)} p={a.p}")
+    # 完整句子（识别把「看一看」听成「看一下」）仍应留在当前位置附近
+    check(a.p >= 6, f"仍在当前句内继续推进：{a.p}")
+
+
 def test_progress_and_payload() -> None:
     print("进度与 payload")
     idx = ScriptIndex.build(SCRIPT)
@@ -332,6 +360,7 @@ def main() -> int:
                test_cold_start_middle, test_jump_to_clause,
                test_mid_score_stall_tail, test_replace_discards_stale_tail,
                test_large_chunk_burst, test_replace_does_not_falsely_rewind,
+               test_similar_phrase_does_not_jump_to_later_copy,
                test_progress_and_payload):
         fn()
     print()

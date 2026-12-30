@@ -20,11 +20,12 @@ from typing import Any
 UP_HELLO = "hello"      # {"t":"hello","sid","mime","video":{...},"audio":{...}}
 UP_SCRIPT = "script"    # {"t":"script","text":"全稿"}
 UP_RESET = "reset"      # {"t":"reset","clause":0}     可选，跳到某句
+UP_SEEK = "seek"        # {"t":"seek","p":123}         手动滑动后从新位置开始读
 UP_END = "end"          # {"t":"end"}                  收工，flush 最后一块
 UP_PING = "ping"        # {"t":"ping","ts":123}
 UP_RESUME = "resume"    # {"t":"resume"} 开始/继续朗读（重新建立云端会话）
 
-UP_KINDS = {UP_HELLO, UP_SCRIPT, UP_RESET, UP_END, UP_PING, UP_RESUME}
+UP_KINDS = {UP_HELLO, UP_SCRIPT, UP_RESET, UP_SEEK, UP_END, UP_PING, UP_RESUME}
 
 # ---------------- 下行：Mac → iPhone ----------------
 

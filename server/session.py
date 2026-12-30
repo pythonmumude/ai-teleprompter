@@ -230,6 +230,23 @@ class Session:
         if not self.aligner:
             return None
         r = self.aligner.jump_to_clause(clause)
+        self._restart_after_manual_jump()
+        self.snap.p, self.snap.clause = r.p, r.clause
+        self.snap.progress = self.aligner.progress
+        return self._manual_cursor(r)
+
+    def seek_position(self, p: int) -> dict | None:
+        """手指滑动后从新位置开始读：对齐指针跳到该字，并重建云端识别任务。"""
+        if not self.aligner:
+            return None
+        r = self.aligner.jump_to_position(p)
+        self._restart_after_manual_jump()
+        self.snap.p, self.snap.clause = r.p, r.clause
+        self.snap.progress = self.aligner.progress
+        return self._manual_cursor(r)
+
+    def _restart_after_manual_jump(self) -> None:
+        """手动改位置后让云端口播从新位置重新开始，避免旧句子尾巴干扰。"""
         if self.active:
             now = time.monotonic()
             self.active_since = now
@@ -238,9 +255,11 @@ class Session:
             self._reset_audio_pipeline()
             self.asr.reset()
             self.asr.start()
-        self.snap.p, self.snap.clause = r.p, r.clause
-        self.snap.progress = self.aligner.progress
-        return self._cursor_msg(r)
+
+    def _manual_cursor(self, r) -> dict:
+        msg = self._cursor_msg(r)
+        msg["manual"] = True
+        return msg
 
     # ---------------- 音频 ----------------
 

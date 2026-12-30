@@ -26,7 +26,10 @@
 
   /* 顶部极简控制条 */
   #bar{flex:none;display:flex;align-items:center;gap:6px 10px;flex-wrap:wrap;
-    padding:calc(var(--sa-top) + 6px) 12px 6px;
+    padding-top:calc(var(--sa-top) + 6px);
+    padding-bottom:6px;
+    padding-left:calc(12px + env(safe-area-inset-left, 0px));
+    padding-right:calc(12px + env(safe-area-inset-right, 0px));
     background:rgba(14,15,18,.86);
     -webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);
     position:relative;z-index:10;font-size:12px;color:#b6b6bb}
@@ -53,6 +56,8 @@
   body.hmirror.vmirror #clip{transform:scaleX(-1) scaleY(-1)}
   #lines{position:absolute;left:0;right:0;top:0;
     padding:14px 22px 60vh;will-change:transform;text-align:left}
+  /* 顶部阅读时，顶栏收起后仍要避开刘海/状态栏 */
+  body.anchor-top.bar-hidden #lines{padding-top:calc(14px + var(--sa-top))}
   #lines.center{text-align:center}
   .cl{font-size:var(--fs);line-height:calc(1em + var(--gap));color:var(--dim);
     margin:0;font-weight:500;transition:color .2s}
@@ -104,6 +109,7 @@
   <button class="tog" id="btnMirV">上下镜像</button>
   <button class="tog" id="btnMirH">左右镜像</button>
   <button class="tog" id="btnAlign">左对齐</button>
+  <button class="tog" id="btnAnchor">阅读:居中</button>
   <button class="tog" id="btnRestart">重来</button>
 </header>
 
@@ -170,6 +176,7 @@
     mirV: LS.get("mirV", "0") === "1",
     mirH: LS.get("mirH", "0") === "1",
     center: LS.get("center", "0") === "1",
+    anchorTop: LS.get("anchorTop", "0") === "1",
   };
 
   // ---------------- 顶栏：朗读时自动隐藏，点屏幕再出现 ----------------
@@ -207,18 +214,23 @@
     $("gap").value = prefs.gap; $("gapv").textContent = prefs.gap;
     document.body.classList.toggle("vmirror", prefs.mirV);
     document.body.classList.toggle("hmirror", prefs.mirH);
+    document.body.classList.toggle("anchor-top", prefs.anchorTop);
     els.lines.classList.toggle("center", prefs.center);
     $("btnMirV").classList.toggle("on", prefs.mirV);
     $("btnMirH").classList.toggle("on", prefs.mirH);
     $("btnAlign").textContent = prefs.center ? "居中" : "左对齐";
     $("btnAlign").classList.toggle("on", prefs.center);
+    $("btnAnchor").textContent = prefs.anchorTop ? "阅读:顶部" : "阅读:居中";
+    $("btnAnchor").classList.toggle("on", prefs.anchorTop);
     $("btnRestart").classList.toggle("on", running);
     LS.set("fs", String(prefs.fs));
     LS.set("gap", String(prefs.gap));
     LS.set("mirV", prefs.mirV ? "1" : "0");
     LS.set("mirH", prefs.mirH ? "1" : "0");
     LS.set("center", prefs.center ? "1" : "0");
+    LS.set("anchorTop", prefs.anchorTop ? "1" : "0");
     if (prompter) {
+      prompter.setAnchorMode(prefs.anchorTop ? "top" : "center");
       prompter.measure();
       if (prompter.curIdx >= 0) prompter.scrollTo(prompter.curIdx, false);
     }
@@ -228,6 +240,7 @@
   $("btnMirV").onclick = () => { prefs.mirV = !prefs.mirV; applyPrefs(); };
   $("btnMirH").onclick = () => { prefs.mirH = !prefs.mirH; applyPrefs(); };
   $("btnAlign").onclick = () => { prefs.center = !prefs.center; applyPrefs(); };
+  $("btnAnchor").onclick = () => { prefs.anchorTop = !prefs.anchorTop; applyPrefs(); };
 
   // ---------------- 编辑区 ----------------
   function showEdit(show) {
@@ -379,12 +392,60 @@
     startReading();
   };
 
-  // 点屏幕：朗读时显示/隐藏顶栏；显示后 5 秒没有操作会再次收起
-  $("stage").addEventListener("click", () => {
-    if (!running) return;
+  // ---------------- 手势：上下拖动查看文案 / 轻点显隐顶栏 ----------------
+  // 拖动时暂停自动滚动；松手后以阅读锚点处的文字为新起点，并通知后端从那里重新对齐。
+  const stageEl = $("stage");
+  let drag = null;
+  function canDrag() {
+    return !!(prompter && prompter.clauses.length
+      && !$("edit").classList.contains("show"));
+  }
+  stageEl.addEventListener("pointerdown", (e) => {
+    if (!canDrag() || drag) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    drag = {
+      id: e.pointerId,
+      y: e.clientY,
+      start: prompter.scrollY === null ? 0 : prompter.scrollY,
+      moved: false,
+      vmirror: document.body.classList.contains("vmirror"),
+    };
+    try { stageEl.setPointerCapture(e.pointerId); } catch (_) {}
+  });
+  stageEl.addEventListener("pointermove", (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const dy = e.clientY - drag.y;
+    if (!drag.moved) {
+      if (Math.abs(dy) < 8) return;
+      drag.moved = true;
+      clearTimeout(barTimer);
+      prompter.beginManual();
+    }
+    // 上下镜像时画面方向反转，手指方向也要跟着反转，文案才会跟手。
+    const delta = drag.vmirror ? dy : -dy;
+    prompter.manualScrollTo(drag.start + delta);
+    e.preventDefault();
+  });
+  function endDrag(e, cancelled) {
+    if (!drag || e.pointerId !== drag.id) return;
+    const d = drag;
+    drag = null;
+    try { stageEl.releasePointerCapture(e.pointerId); } catch (_) {}
+    if (d.moved) {
+      const pos = prompter.positionAtAnchor();
+      prompter.seekTo(pos);
+      if (running && capture) capture.seek(pos);
+      if (running) scheduleHideBar();
+      return;
+    }
+    if (cancelled || !running) return;
+    // 轻点：显隐顶栏（替代原来的 click；iOS 上 pointerup 比 click 更可靠）
     if (document.body.classList.contains("bar-hidden")) showBar(true);
     else hideBar();
-  });
+  }
+  stageEl.addEventListener("pointerup", (e) => endDrag(e, false));
+  stageEl.addEventListener("pointercancel", (e) => endDrag(e, true));
+
   $("bar").addEventListener("pointerdown", () => clearTimeout(barTimer));
   $("bar").addEventListener("pointerup", () => { if (running) scheduleHideBar(); });
   $("bar").addEventListener("pointercancel", () => { if (running) scheduleHideBar(); });
@@ -392,8 +453,9 @@
 
   // ---------------- 重来：回到第一句，重建云端识别任务 ----------------
   $("btnRestart").onclick = () => {
-    if (!running || !prompter) return;
+    if (!prompter || !prompter.clauses.length) return;
     if (capture) capture.resetTo(0);
+    prompter.seekTo(0);
     prompter.onCursor({p: 0, rewound: true, frozen: true, manual: true});
   };
 

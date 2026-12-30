@@ -240,7 +240,10 @@ systemctl status ai-teleprompter
 - **字号 / 行间距独立滑杆**：行间距是字号之外的固定 px 空白（默认 22px），调字号不会影响行距，调行距也不会影响字号
 - **上下镜像 / 左右镜像**：两个独立开关，适配各类提词器分光玻璃
 - **对齐方式**：左对齐 / 居中一键切换
+- **阅读位置**：原居中阅读 / 顶部阅读一键切换（顶部模式让文案从屏幕上方开始排，当前句贴着顶部往下换行）
+- **手动上下滑动**：朗读时也能用手指上下拖动查看文案；松手后以阅读位置那一行为新起点，从那里接着读（自动滚动暂停后重新从新位置跟随）
 - **重来**：回到第一句开头，并重建云端识别任务
+- **近义句防误跳**：稿中多处出现相似词句时，流式中间结果不会再把画面突然拉到后文的相似句
 - **沉浸无打扰**：开始朗读后顶部工具栏自动收起；**轻点屏幕**重新唤出，5 秒无操作再次收起
 - **视觉层次**：已读句变暗、未读句灰白、**当前句整句黄色加粗**
 
@@ -302,6 +305,7 @@ python3 -B tests/test_session_lifecycle.py
 python3 -B -m unittest discover -s tests -p test_follow.py
 node --test tests/test_motion.cjs
 python3 -B tests/browser_follow.py  # 需本机安装 Chrome 与 Python Playwright
+python3 -B tests/browser_manual.py # 横屏手动滑动 / 阅读位置 / 重来（同样只需本机 Chrome）
 ```
 
 全部测试均在离线环境运行，不调用付费接口。
